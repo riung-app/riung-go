@@ -168,5 +168,7 @@ Each answer is kept in memory for 60 seconds per route and page, so your users s
 - Nothing of the incoming request is forwarded to Riung: no header, no cookie, no query parameter except the checked `limit` and `offset`. Each upstream request is built from scratch.
 - The error returned by `authorize` is never sent to the caller.
 - With an `authorize` function, answers carry `Cache-Control: no-store`.
+- **Put your own rate limit in front of the proxy.** The Riung quota (120 requests per key per minute) is shared by all your users. The cache absorbs repeated requests, but one caller asking for many different pages can spend the quota for everyone. This matters most with `riung.PublicRead()`, where anyone on the internet can call the proxy.
+- Serve the proxy over HTTPS, like the rest of your API: your users' session tokens travel to it.
 - The API is read-only. The proxy does not add CORS headers; add them in your own middleware if a browser app calls it.
 - Member data holds a membership ID, name, role names and join date. Riung never returns email addresses, phone numbers or dues data.
