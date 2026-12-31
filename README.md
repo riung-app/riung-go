@@ -134,7 +134,7 @@ Paths are relative to where the handler is mounted. Every route is `GET`, except
 | Route | Answer (status 200) | Riung scope |
 | --- | --- | --- |
 | `/space` | the space | `space:read` |
-| `/members?limit=&offset=` | page of members | `members:read` |
+| `/members?limit=&offset=&q=` | page of members; `q` keeps names that contain it | `members:read` |
 | `/events?limit=&offset=` | page of events | `events:read` |
 | `/events/{eventId}` | one event | `events:read` |
 | `/announcements?limit=&offset=` | page of announcements | `announcements:read` |

@@ -319,6 +319,27 @@ func TestHandlerAuthorizeFailureNeverReachesRiung(t *testing.T) {
 	}
 }
 
+func TestHandlerMemberSearch(t *testing.T) {
+	fake, client := newFake(t, success(page(memberJSON)))
+	h := NewHandler(client, allow)
+	// Trimmed, sent as one query value, and cached whatever the case.
+	for _, target := range []string{"/members?q=%20Siti%20Am%26x%3D1%20", "/members?q=siti+am%26X%3D1"} {
+		if recorder := call(h, "GET", target); recorder.Code != 200 {
+			t.Fatalf("%s = %d %s", target, recorder.Code, recorder.Body)
+		}
+	}
+	requests := fake.seen()
+	if len(requests) != 1 || requests[0].URL.String() != "/open/v1/members?limit=20&q=Siti+Am%26x%3D1" {
+		t.Fatalf("upstream = %d requests, %v", len(requests), requests)
+	}
+	wantError(t, call(h, "GET", "/members?q="+strings.Repeat("a", 101)), 422, "VALIDATION_ERROR")
+	// Other lists do not search: q stays behind.
+	call(h, "GET", "/events?q=kajian")
+	if last := fake.seen()[len(fake.seen())-1]; last.URL.String() != "/open/v1/events?limit=20" {
+		t.Fatalf("events upstream = %s", last.URL)
+	}
+}
+
 func TestHandlerForwardsNothingOfTheIncomingRequest(t *testing.T) {
 	fake, client := newFake(t, success(page(memberJSON)))
 	h := NewHandler(client, allow)

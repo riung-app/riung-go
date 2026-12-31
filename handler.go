@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -26,6 +27,8 @@ const (
 	defaultLimit = 20
 	maxLimit     = 100
 	maxOffset    = 100000
+	// maxQuery bounds the search text of /members, in characters.
+	maxQuery = 100
 )
 
 // HandlerOption configures the proxy handler.
@@ -150,7 +153,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Nothing of the incoming request goes upstream except what is parsed here:
-	// a fixed route, a UUID, and a validated limit and offset.
+	// a fixed route, a UUID, a validated limit and offset, and the bounded
+	// search text of /members.
 	path := r.URL.Path
 	switch {
 	case path == "/membership" && h.emailOf != nil:
@@ -165,6 +169,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR",
 				"limit must be 1 to 100 and offset 0 to 100000")
 			return
+		}
+		if path == "/members" {
+			// The one free text that goes upstream: trimmed and bounded here,
+			// sent as a query value and matched literally by Riung.
+			page.Query = strings.TrimSpace(r.URL.Query().Get("q"))
+			if utf8.RuneCountInString(page.Query) > maxQuery {
+				writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "q must be at most 100 characters")
+				return
+			}
 		}
 		h.serve(w, r, strings.ToLower(path), &page)
 	case isItemPath(path, "/events/"), isItemPath(path, "/announcements/"), isItemPath(path, "/posts/"):
@@ -222,6 +235,10 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, path string, pag
 	var query url.Values
 	if page != nil {
 		key += "?limit=" + strconv.Itoa(page.Limit) + "&offset=" + strconv.Itoa(page.Offset)
+		if page.Query != "" {
+			// Case is ignored upstream, so one entry serves every casing.
+			key += "&q=" + url.QueryEscape(strings.ToLower(page.Query))
+		}
 		query = page.query()
 	}
 

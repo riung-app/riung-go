@@ -104,6 +104,10 @@ func (c *Client) GoString() string { return c.String() }
 type PageParams struct {
 	Limit  int
 	Offset int
+	// Query keeps the items that contain this text. Members only: there it
+	// is matched against the member's name, case ignored. At most 100
+	// characters.
+	Query string
 }
 
 // Page is one page of a list. Total counts every item the key may read.
@@ -210,7 +214,8 @@ func (c *Client) Space(ctx context.Context) (Space, error) {
 }
 
 // Members lists active members shown in the space directory, oldest
-// membership first. Scope: members:read.
+// membership first. With page.Query, only members whose name contains that
+// text. Scope: members:read.
 func (c *Client) Members(ctx context.Context, page PageParams) (Page[Member], error) {
 	return decode[Page[Member]](c.get(ctx, "/members", page.query()))
 }
@@ -409,6 +414,9 @@ func (p PageParams) query() url.Values {
 	}
 	if p.Offset != 0 {
 		query.Set("offset", strconv.Itoa(p.Offset))
+	}
+	if p.Query != "" {
+		query.Set("q", p.Query)
 	}
 	return query
 }
