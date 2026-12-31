@@ -1,0 +1,387 @@
+// Package riung is the server-side client of the Riung Open API, plus a proxy
+// handler that lets a partner's own apps read Riung data through the partner's
+// backend. The API key stays on the server: it is sent to Riung in the
+// Authorization header only and never appears in a URL, a log line, an error
+// or a response.
+package riung
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultBaseURL = "https://api.lokio.link"
+	keyPrefix      = "riung_live_"
+	// maxBody bounds one upstream answer held in memory.
+	maxBody = 16 << 20
+)
+
+// Client calls the Riung Open API. It is safe for concurrent use.
+type Client struct {
+	key     string
+	baseURL string
+	http    *http.Client
+
+	mu      sync.Mutex
+	rate    RateLimit
+	hasRate bool
+}
+
+// Option configures a Client.
+type Option func(*Client)
+
+// WithBaseURL replaces the default https://api.lokio.link. The URL must use
+// HTTPS; plain HTTP is accepted for a loopback host only (local development).
+func WithBaseURL(baseURL string) Option {
+	return func(c *Client) { c.baseURL = baseURL }
+}
+
+// WithHTTPClient replaces the default HTTP client (10 s timeout, redirects not
+// followed).
+func WithHTTPClient(httpClient *http.Client) Option {
+	return func(c *Client) { c.http = httpClient }
+}
+
+// NewClient returns a client for one API key. Read the key from the
+// environment of your server; never ship it in an app.
+func NewClient(apiKey string, options ...Option) (*Client, error) {
+	if apiKey == "" {
+		return nil, errors.New("riung: API key is empty")
+	}
+	if !strings.HasPrefix(apiKey, keyPrefix) {
+		return nil, errors.New("riung: API key must start with " + keyPrefix)
+	}
+	c := &Client{key: apiKey, baseURL: defaultBaseURL}
+	for _, option := range options {
+		option(c)
+	}
+	if c.http == nil {
+		c.http = &http.Client{
+			Timeout: 10 * time.Second,
+			// The API never redirects; following one could send the key elsewhere.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
+	base, err := url.Parse(c.baseURL)
+	if err != nil || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
+		return nil, errors.New("riung: base URL must look like https://host")
+	}
+	if base.Scheme != "https" && !(base.Scheme == "http" && isLoopback(base.Hostname())) {
+		return nil, errors.New("riung: base URL must use HTTPS (plain HTTP is allowed for a loopback host only)")
+	}
+	c.baseURL = strings.TrimRight(base.String(), "/")
+	return c, nil
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// String hides the API key when a client is printed.
+func (c *Client) String() string { return "riung.Client(" + c.baseURL + ")" }
+
+// GoString hides the API key when a client is printed with %#v.
+func (c *Client) GoString() string { return c.String() }
+
+// PageParams selects one page of a list. A zero Limit means the API default
+// (20); the maximum is 100.
+type PageParams struct {
+	Limit  int
+	Offset int
+}
+
+// Page is one page of a list. Total counts every item the key may read.
+type Page[T any] struct {
+	Items  []T   `json:"items"`
+	Total  int64 `json:"total"`
+	Limit  int   `json:"limit"`
+	Offset int   `json:"offset"`
+}
+
+// Space is the space the key belongs to.
+type Space struct {
+	ID                 string  `json:"id"`
+	Slug               string  `json:"slug"`
+	Name               string  `json:"name"`
+	Summary            *string `json:"summary"`
+	Description        *string `json:"description"`
+	LogoURL            *string `json:"logo_url"`
+	CoverImageURL      *string `json:"cover_image_url"`
+	Type               string  `json:"type"`
+	VerificationStatus string  `json:"verification_status"`
+	City               *string `json:"city"`
+	Region             *string `json:"region"`
+	CountryCode        *string `json:"country_code"`
+	Timezone           string  `json:"timezone"`
+}
+
+// Member is an active member shown in the space directory. ID is the
+// membership ID, stable per member and space.
+type Member struct {
+	ID       string     `json:"id"`
+	Name     string     `json:"name"`
+	Roles    []string   `json:"roles"`
+	JoinedAt *time.Time `json:"joined_at"`
+}
+
+// Event is one scheduled occurrence of a space activity. SeriesID is shared by
+// the occurrences of a recurring activity.
+type Event struct {
+	ID            string    `json:"id"`
+	SeriesID      string    `json:"series_id"`
+	Title         string    `json:"title"`
+	Summary       *string   `json:"summary"`
+	Description   *string   `json:"description"`
+	Type          string    `json:"type"`
+	Visibility    string    `json:"visibility"`
+	Timezone      string    `json:"timezone"`
+	LocationType  string    `json:"location_type"`
+	CoverImageURL *string   `json:"cover_image_url"`
+	StartsAt      time.Time `json:"starts_at"`
+	EndsAt        time.Time `json:"ends_at"`
+	Canceled      bool      `json:"canceled"`
+}
+
+// Announcement is a general announcement published to all members.
+type Announcement struct {
+	ID          string     `json:"id"`
+	Title       string     `json:"title"`
+	Body        string     `json:"body"`
+	Pinned      bool       `json:"pinned"`
+	PublishedAt *time.Time `json:"published_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
+// Space returns the space the key belongs to. Scope: space:read.
+func (c *Client) Space(ctx context.Context) (Space, error) {
+	return decode[Space](c.get(ctx, "/space", nil))
+}
+
+// Members lists active members shown in the space directory, oldest
+// membership first. Scope: members:read.
+func (c *Client) Members(ctx context.Context, page PageParams) (Page[Member], error) {
+	return decode[Page[Member]](c.get(ctx, "/members", page.query()))
+}
+
+// Events lists space activities, one item per scheduled occurrence, newest
+// first. Scope: events:read.
+func (c *Client) Events(ctx context.Context, page PageParams) (Page[Event], error) {
+	return decode[Page[Event]](c.get(ctx, "/events", page.query()))
+}
+
+// Event returns one scheduled occurrence. Scope: events:read.
+func (c *Client) Event(ctx context.Context, id string) (Event, error) {
+	return decode[Event](c.getByID(ctx, "/events/", id))
+}
+
+// Announcements lists general announcements, pinned first, then newest.
+// Scope: announcements:read.
+func (c *Client) Announcements(ctx context.Context, page PageParams) (Page[Announcement], error) {
+	return decode[Page[Announcement]](c.get(ctx, "/announcements", page.query()))
+}
+
+// Announcement returns one general announcement. Scope: announcements:read.
+func (c *Client) Announcement(ctx context.Context, id string) (Announcement, error) {
+	return decode[Announcement](c.getByID(ctx, "/announcements/", id))
+}
+
+// RateLimit is the quota state of the key, as of the last answer.
+type RateLimit struct {
+	Limit     int           // requests allowed per minute
+	Remaining int           // requests left in the current minute
+	Reset     time.Duration // time until the quota resets
+}
+
+// RateLimit returns the rate-limit headers of the last answer that carried
+// them. The boolean is false until one has been seen.
+func (c *Client) RateLimit() (RateLimit, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rate, c.hasRate
+}
+
+func (p PageParams) query() url.Values {
+	query := url.Values{}
+	if p.Limit != 0 {
+		query.Set("limit", strconv.Itoa(p.Limit))
+	}
+	if p.Offset != 0 {
+		query.Set("offset", strconv.Itoa(p.Offset))
+	}
+	return query
+}
+
+func decode[T any](raw json.RawMessage, err error) (T, error) {
+	var value T
+	if err != nil {
+		return value, err
+	}
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return value, fmt.Errorf("riung: decode results: %w", err)
+	}
+	return value, nil
+}
+
+// getByID answers NOT_FOUND without a request when id is not a UUID, so
+// nothing but a UUID is ever placed in an upstream path.
+func (c *Client) getByID(ctx context.Context, prefix, id string) (json.RawMessage, error) {
+	if !isUUID(id) {
+		return nil, &Error{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "id is not a UUID"}
+	}
+	return c.get(ctx, prefix+id, nil)
+}
+
+func isUUID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		switch {
+		case i == 8 || i == 13 || i == 18 || i == 23:
+			if ch != '-' {
+				return false
+			}
+		case ch >= '0' && ch <= '9', ch >= 'a' && ch <= 'f', ch >= 'A' && ch <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// get performs one GET under /open/v1 and returns the `results` value of the
+// envelope. Every request is built from scratch: only the key, in the
+// Authorization header, and the given query leave this process.
+func (c *Client) get(ctx context.Context, path string, query url.Values) (json.RawMessage, error) {
+	target := c.baseURL + "/open/v1" + path
+	if len(query) > 0 {
+		target += "?" + query.Encode()
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, fmt.Errorf("riung: %w", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+c.key)
+	request.Header.Set("Accept", "application/json")
+
+	response, err := c.http.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("riung: %w", err)
+	}
+	defer response.Body.Close()
+	c.recordRate(response.Header)
+
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
+	if err != nil {
+		return nil, fmt.Errorf("riung: read answer: %w", err)
+	}
+	var envelope struct {
+		Results json.RawMessage `json:"results"`
+		Meta    struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"meta"`
+	}
+	decodeErr := json.Unmarshal(body, &envelope)
+
+	if response.StatusCode != http.StatusOK {
+		// The body of a failure may not be an envelope (a gateway page, for example).
+		apiError := &Error{
+			Status:     response.StatusCode,
+			Code:       envelope.Meta.Error.Code,
+			Message:    envelope.Meta.Error.Message,
+			RetryAfter: retryAfter(response.Header.Get("Retry-After")),
+		}
+		if apiError.Message == "" {
+			apiError.Message = http.StatusText(response.StatusCode)
+		}
+		return nil, apiError
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("riung: decode answer: %w", decodeErr)
+	}
+	return envelope.Results, nil
+}
+
+func (c *Client) recordRate(header http.Header) {
+	limit, err := strconv.Atoi(header.Get("X-RateLimit-Limit"))
+	if err != nil {
+		return
+	}
+	remaining, _ := strconv.Atoi(header.Get("X-RateLimit-Remaining"))
+	reset, _ := strconv.Atoi(header.Get("X-RateLimit-Reset"))
+	c.mu.Lock()
+	c.rate = RateLimit{Limit: limit, Remaining: remaining, Reset: time.Duration(reset) * time.Second}
+	c.hasRate = true
+	c.mu.Unlock()
+}
+
+// retryAfter reads a Retry-After header: seconds, or an HTTP date.
+func retryAfter(value string) time.Duration {
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		if wait := time.Until(at); wait > 0 {
+			return wait
+		}
+	}
+	return 0
+}
+
+// Error is a failure answered by the Riung Open API. Match it with errors.Is
+// and the Err* values, or read it with errors.As.
+type Error struct {
+	Status     int           // HTTP status
+	Code       string        // meta.error.code, for example NOT_FOUND; empty when the answer had none
+	Message    string        // meta.error.message
+	RetryAfter time.Duration // Retry-After header; zero when absent
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("riung: %d %s: %s", e.Status, e.Code, e.Message)
+}
+
+// Is reports whether target is the Err* value of this error's HTTP status.
+func (e *Error) Is(target error) bool {
+	switch target {
+	case ErrUnauthenticated:
+		return e.Status == http.StatusUnauthorized
+	case ErrInsufficientScope:
+		return e.Status == http.StatusForbidden
+	case ErrNotFound:
+		return e.Status == http.StatusNotFound
+	case ErrRateLimited:
+		return e.Status == http.StatusTooManyRequests
+	case ErrUnavailable:
+		return e.Status == http.StatusServiceUnavailable
+	}
+	return false
+}
+
+// Values for errors.Is(err, ...) on an error returned by a Client.
+var (
+	ErrUnauthenticated   = errors.New("riung: unauthenticated")     // 401: key missing, unknown, revoked or expired
+	ErrInsufficientScope = errors.New("riung: insufficient scope")  // 403: the key lacks the scope of the endpoint
+	ErrNotFound          = errors.New("riung: not found")           // 404
+	ErrRateLimited       = errors.New("riung: rate limited")        // 429: see Error.RetryAfter
+	ErrUnavailable       = errors.New("riung: service unavailable") // 503
+)

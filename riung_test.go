@@ -1,0 +1,490 @@
+package riung
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	testKey = "riung_live_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	eventID = "0b9f6a4e-3c1d-4b7a-9a52-6d0c2f1e8a11"
+)
+
+// fakeRiung is a stand-in for the Riung Open API that records what it receives.
+type fakeRiung struct {
+	mu       sync.Mutex
+	requests []*http.Request
+	respond  http.HandlerFunc
+}
+
+func newFake(t *testing.T, respond http.HandlerFunc) (*fakeRiung, *Client) {
+	t.Helper()
+	fake := &fakeRiung{respond: respond}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fake.mu.Lock()
+		fake.requests = append(fake.requests, r)
+		respond := fake.respond
+		fake.mu.Unlock()
+		respond(w, r)
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewClient(testKey, WithBaseURL(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fake, client
+}
+
+func (f *fakeRiung) seen() []*http.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*http.Request(nil), f.requests...)
+}
+
+func (f *fakeRiung) setRespond(respond http.HandlerFunc) {
+	f.mu.Lock()
+	f.respond = respond
+	f.mu.Unlock()
+}
+
+func success(results string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Limit", "120")
+		w.Header().Set("X-RateLimit-Remaining", "117")
+		w.Header().Set("X-RateLimit-Reset", "42")
+		io.WriteString(w, `{"status":"success","httpCode":"200001","results":`+results+`,"meta":{}}`)
+	}
+}
+
+func failure(status int, code, message string, headers ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		for i := 0; i+1 < len(headers); i += 2 {
+			w.Header().Set(headers[i], headers[i+1])
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, `{"status":"`+code+`","httpCode":"000","results":{},"meta":{"error":{"code":"`+code+`","message":"`+message+`"}}}`)
+	}
+}
+
+const (
+	spaceJSON = `{"id":"0b9f6a4e-3c1d-4b7a-9a52-6d0c2f1e8a11","slug":"alumni-durisawo","name":"Alumni Durisawo",
+		"summary":"Ikatan alumni.","description":null,"logo_url":null,"cover_image_url":null,"type":"community",
+		"verification_status":"verified","city":"Ponorogo","region":"Jawa Timur","country_code":"ID","timezone":"Asia/Jakarta"}`
+	memberJSON = `{"id":"11111111-1111-4111-8111-111111111111","name":"Raka","roles":["Ketua"],"joined_at":"2024-01-02T03:04:05Z"}`
+	eventJSON  = `{"id":"0b9f6a4e-3c1d-4b7a-9a52-6d0c2f1e8a11","series_id":"22222222-2222-4222-8222-222222222222","title":"Reuni",
+		"summary":null,"description":"Temu kangen","type":"gathering","visibility":"members","timezone":"Asia/Jakarta",
+		"location_type":"offline","cover_image_url":null,"starts_at":"2027-01-10T09:00:00+07:00","ends_at":"2027-01-10T12:00:00+07:00","canceled":false}`
+	announcementJSON = `{"id":"33333333-3333-4333-8333-333333333333","title":"Iuran","body":"Halo","pinned":true,
+		"published_at":null,"updated_at":"2026-12-01T00:00:00Z"}`
+)
+
+func page(item string) string {
+	return `{"items":[` + item + `],"total":41,"limit":5,"offset":10}`
+}
+
+func TestNewClientRefusesBadInput(t *testing.T) {
+	for name, build := range map[string]func() (*Client, error){
+		"empty key":    func() (*Client, error) { return NewClient("") },
+		"wrong prefix": func() (*Client, error) { return NewClient("sk_live_abc") },
+		"plain http":   func() (*Client, error) { return NewClient(testKey, WithBaseURL("http://api.lokio.link")) },
+		"query in url": func() (*Client, error) { return NewClient(testKey, WithBaseURL("https://api.lokio.link?key=x")) },
+	} {
+		if _, err := build(); err == nil {
+			t.Errorf("%s: want an error", name)
+		} else if strings.Contains(err.Error(), "sk_live_abc") {
+			t.Errorf("%s: error repeats the key", name)
+		}
+	}
+	client, err := NewClient(testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if printed := client.String() + client.GoString(); strings.Contains(printed, testKey) {
+		t.Errorf("printed client shows the key: %s", printed)
+	}
+}
+
+func TestOperationsDecode(t *testing.T) {
+	ctx := context.Background()
+	fake, client := newFake(t, nil)
+
+	fake.setRespond(success(spaceJSON))
+	space, err := client.Space(ctx)
+	if err != nil || space.Slug != "alumni-durisawo" || space.Description != nil || *space.City != "Ponorogo" || space.Timezone != "Asia/Jakarta" {
+		t.Fatalf("Space = %+v, %v", space, err)
+	}
+
+	fake.setRespond(success(page(memberJSON)))
+	members, err := client.Members(ctx, PageParams{Limit: 5, Offset: 10})
+	if err != nil || members.Total != 41 || members.Limit != 5 || members.Offset != 10 || len(members.Items) != 1 ||
+		members.Items[0].Roles[0] != "Ketua" || members.Items[0].JoinedAt.Year() != 2024 {
+		t.Fatalf("Members = %+v, %v", members, err)
+	}
+
+	fake.setRespond(success(page(eventJSON)))
+	events, err := client.Events(ctx, PageParams{})
+	if err != nil || len(events.Items) != 1 || events.Items[0].SeriesID == "" || events.Items[0].LocationType != "offline" {
+		t.Fatalf("Events = %+v, %v", events, err)
+	}
+
+	fake.setRespond(success(eventJSON))
+	event, err := client.Event(ctx, eventID)
+	if err != nil || event.Title != "Reuni" || event.Summary != nil || *event.Description != "Temu kangen" ||
+		event.EndsAt.Sub(event.StartsAt) != 3*time.Hour || event.Canceled {
+		t.Fatalf("Event = %+v, %v", event, err)
+	}
+
+	fake.setRespond(success(page(announcementJSON)))
+	announcements, err := client.Announcements(ctx, PageParams{Limit: 5})
+	if err != nil || len(announcements.Items) != 1 || !announcements.Items[0].Pinned {
+		t.Fatalf("Announcements = %+v, %v", announcements, err)
+	}
+
+	fake.setRespond(success(announcementJSON))
+	announcement, err := client.Announcement(ctx, "33333333-3333-4333-8333-333333333333")
+	if err != nil || announcement.Body != "Halo" || announcement.PublishedAt != nil || announcement.UpdatedAt.IsZero() {
+		t.Fatalf("Announcement = %+v, %v", announcement, err)
+	}
+
+	wantURLs := []string{
+		"/open/v1/space",
+		"/open/v1/members?limit=5&offset=10",
+		"/open/v1/events",
+		"/open/v1/events/" + eventID,
+		"/open/v1/announcements?limit=5",
+		"/open/v1/announcements/33333333-3333-4333-8333-333333333333",
+	}
+	requests := fake.seen()
+	if len(requests) != len(wantURLs) {
+		t.Fatalf("got %d requests, want %d", len(requests), len(wantURLs))
+	}
+	for i, request := range requests {
+		if request.Method != http.MethodGet || request.URL.String() != wantURLs[i] {
+			t.Errorf("request %d = %s %s, want GET %s", i, request.Method, request.URL, wantURLs[i])
+		}
+		if got := request.Header.Get("Authorization"); got != "Bearer "+testKey {
+			t.Errorf("request %d: Authorization = %q", i, got)
+		}
+		if strings.Contains(request.URL.String(), "riung_live_") {
+			t.Errorf("request %d: key in URL %s", i, request.URL)
+		}
+	}
+
+	rate, ok := client.RateLimit()
+	if !ok || rate != (RateLimit{Limit: 120, Remaining: 117, Reset: 42 * time.Second}) {
+		t.Errorf("RateLimit = %+v, %v", rate, ok)
+	}
+}
+
+func TestErrorsAreTyped(t *testing.T) {
+	ctx := context.Background()
+	fake, client := newFake(t, nil)
+	for _, c := range []struct {
+		respond  http.HandlerFunc
+		sentinel error
+		status   int
+		code     string
+		retry    time.Duration
+	}{
+		{failure(404, "NOT_FOUND", "no such event"), ErrNotFound, 404, "NOT_FOUND", 0},
+		{failure(429, "RATE_LIMITED", "slow down", "Retry-After", "17"), ErrRateLimited, 429, "RATE_LIMITED", 17 * time.Second},
+		{failure(401, "UNAUTHENTICATED", "invalid API key"), ErrUnauthenticated, 401, "UNAUTHENTICATED", 0},
+		{failure(403, "INSUFFICIENT_SCOPE", "missing scope"), ErrInsufficientScope, 403, "INSUFFICIENT_SCOPE", 0},
+		{failure(503, "SERVICE_UNAVAILABLE", "later"), ErrUnavailable, 503, "SERVICE_UNAVAILABLE", 0},
+	} {
+		fake.setRespond(c.respond)
+		_, err := client.Event(ctx, eventID)
+		var apiError *Error
+		if !errors.As(err, &apiError) || !errors.Is(err, c.sentinel) {
+			t.Fatalf("%s: err = %v", c.code, err)
+		}
+		if apiError.Status != c.status || apiError.Code != c.code || apiError.Message == "" || apiError.RetryAfter != c.retry {
+			t.Errorf("%s: error = %+v", c.code, apiError)
+		}
+		if strings.Contains(err.Error(), testKey) {
+			t.Errorf("%s: error shows the key", c.code)
+		}
+		for _, other := range []error{ErrNotFound, ErrRateLimited, ErrUnauthenticated, ErrInsufficientScope, ErrUnavailable} {
+			if other != c.sentinel && errors.Is(err, other) {
+				t.Errorf("%s: also matches %v", c.code, other)
+			}
+		}
+	}
+
+	// A failure that is not an envelope still maps by status.
+	fake.setRespond(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "<html>bad gateway</html>", 503) })
+	if _, err := client.Space(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("gateway page: err = %v", err)
+	}
+
+	// An id that is not a UUID never leaves the process.
+	before := len(fake.seen())
+	if _, err := client.Event(ctx, "../members"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("bad id: err = %v", err)
+	}
+	if len(fake.seen()) != before {
+		t.Error("bad id reached Riung")
+	}
+}
+
+// --- proxy handler ---
+
+func allow(*http.Request) error { return nil }
+
+func call(h http.Handler, method, target string, headers ...string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, target, nil)
+	for i := 0; i+1 < len(headers); i += 2 {
+		request.Header.Set(headers[i], headers[i+1])
+	}
+	recorder := httptest.NewRecorder()
+	h.ServeHTTP(recorder, request)
+	return recorder
+}
+
+func wantError(t *testing.T, recorder *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	if recorder.Code != status || !strings.Contains(recorder.Body.String(), `{"error":{"code":"`+code+`","message":"`) {
+		t.Errorf("got %d %s, want %d %s", recorder.Code, recorder.Body, status, code)
+	}
+}
+
+func mustPanic(t *testing.T, name string, build func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Errorf("%s: want a panic", name)
+		}
+	}()
+	build()
+}
+
+func TestHandlerRefusesWithoutAuthorize(t *testing.T) {
+	_, client := newFake(t, success(spaceJSON))
+	mustPanic(t, "nil authorize", func() { NewHandler(client, nil) })
+	mustPanic(t, "authorize with PublicRead", func() { NewHandler(client, allow, PublicRead()) })
+	mustPanic(t, "nil client", func() { NewHandler(nil, allow) })
+}
+
+func TestHandlerServesResultsWithoutEnvelope(t *testing.T) {
+	fake, client := newFake(t, success(spaceJSON))
+	// Mounted the documented way.
+	mux := http.NewServeMux()
+	mux.Handle("/riung/", http.StripPrefix("/riung", NewHandler(client, allow)))
+
+	recorder := call(mux, "GET", "/riung/space")
+	if recorder.Code != 200 || recorder.Body.String() != spaceJSON {
+		t.Fatalf("got %d %s", recorder.Code, recorder.Body)
+	}
+	if got := recorder.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q", got)
+	}
+
+	fake.setRespond(success(eventJSON))
+	if recorder := call(mux, "GET", "/riung/events/"+eventID); recorder.Code != 200 || recorder.Body.String() != eventJSON {
+		t.Errorf("event: got %d %s", recorder.Code, recorder.Body)
+	}
+	wantError(t, call(mux, "GET", "/riung/nothing"), 404, "NOT_FOUND")
+	wantError(t, call(mux, "GET", "/riung/events/not-a-uuid"), 404, "NOT_FOUND")
+	if len(fake.seen()) != 2 {
+		t.Errorf("unknown paths reached Riung: %d requests", len(fake.seen()))
+	}
+
+	fake.setRespond(failure(404, "NOT_FOUND", "no such announcement"))
+	wantError(t, call(mux, "GET", "/riung/announcements/33333333-3333-4333-8333-333333333333"), 404, "NOT_FOUND")
+}
+
+func TestHandlerAuthorizeFailureNeverReachesRiung(t *testing.T) {
+	fake, client := newFake(t, success(spaceJSON))
+	h := NewHandler(client, func(*http.Request) error { return errors.New("session expired for user 42") })
+	for _, path := range []string{"/space", "/members", "/events/" + eventID, "/nothing"} {
+		recorder := call(h, "GET", path)
+		wantError(t, recorder, 401, "UNAUTHENTICATED")
+		if strings.Contains(recorder.Body.String(), "user 42") {
+			t.Error("the authorize error leaked into the answer")
+		}
+	}
+	if len(fake.seen()) != 0 {
+		t.Errorf("Riung saw %d requests", len(fake.seen()))
+	}
+}
+
+func TestHandlerForwardsNothingOfTheIncomingRequest(t *testing.T) {
+	fake, client := newFake(t, success(page(memberJSON)))
+	h := NewHandler(client, allow)
+	recorder := call(h, "GET", "/members?limit=7&offset=3&api_key=stolen&space=other&limit=99",
+		"Authorization", "Bearer user-session-token",
+		"Cookie", "session=abc",
+		"X-Forwarded-For", "203.0.113.9",
+		"X-Custom", "junk",
+		"User-Agent", "PartnerApp/1.0")
+	if recorder.Code != 200 {
+		t.Fatalf("got %d %s", recorder.Code, recorder.Body)
+	}
+	requests := fake.seen()
+	if len(requests) != 1 {
+		t.Fatalf("Riung saw %d requests", len(requests))
+	}
+	upstream := requests[0]
+	if upstream.URL.String() != "/open/v1/members?limit=7&offset=3" {
+		t.Errorf("upstream URL = %s", upstream.URL)
+	}
+	if got := upstream.Header.Get("Authorization"); got != "Bearer "+testKey {
+		t.Errorf("upstream Authorization = %q", got)
+	}
+	for _, name := range []string{"Cookie", "X-Forwarded-For", "X-Custom"} {
+		if upstream.Header.Get(name) != "" {
+			t.Errorf("header %s was forwarded", name)
+		}
+	}
+	if strings.Contains(upstream.Header.Get("User-Agent"), "PartnerApp") {
+		t.Error("User-Agent was forwarded")
+	}
+	if strings.Contains(recorder.Body.String()+recorder.Header().Get("Location"), "riung_live_") {
+		t.Error("the key is in the answer")
+	}
+}
+
+func TestHandlerValidatesPageBeforeCallingRiung(t *testing.T) {
+	fake, client := newFake(t, success(page(eventJSON)))
+	h := NewHandler(client, allow)
+	for _, query := range []string{"limit=0", "limit=101", "limit=abc", "limit=", "limit=-1", "offset=-1", "offset=x", "offset=100001"} {
+		wantError(t, call(h, "GET", "/events?"+query), 422, "VALIDATION_ERROR")
+	}
+	if len(fake.seen()) != 0 {
+		t.Errorf("Riung saw %d requests", len(fake.seen()))
+	}
+	if recorder := call(h, "GET", "/events?limit=100&offset=0"); recorder.Code != 200 {
+		t.Errorf("valid page: got %d %s", recorder.Code, recorder.Body)
+	}
+}
+
+func TestHandlerPublicModeNeverServesMembers(t *testing.T) {
+	fake, client := newFake(t, success(page(memberJSON)))
+	h := NewHandler(client, nil, PublicRead())
+	wantError(t, call(h, "GET", "/members"), 404, "NOT_FOUND")
+	wantError(t, call(h, "GET", "/members?limit=5"), 404, "NOT_FOUND")
+	if len(fake.seen()) != 0 {
+		t.Errorf("Riung saw %d requests", len(fake.seen()))
+	}
+	fake.setRespond(success(page(eventJSON)))
+	if recorder := call(h, "GET", "/events"); recorder.Code != 200 {
+		t.Errorf("events: got %d %s", recorder.Code, recorder.Body)
+	}
+}
+
+func TestHandlerCache(t *testing.T) {
+	fake, client := newFake(t, success(page(eventJSON)))
+	h := NewHandler(client, allow)
+
+	first := call(h, "GET", "/events")
+	// The default page and its explicit form share one entry.
+	second := call(h, "GET", "/events?limit=20&offset=0")
+	if first.Code != 200 || second.Body.String() != first.Body.String() || len(fake.seen()) != 1 {
+		t.Fatalf("fresh answer not reused: %d requests", len(fake.seen()))
+	}
+
+	// Once the entry is older than the TTL, Riung is asked again; a 429 or a
+	// 503 is then answered from the cache.
+	inner := h.(*handler)
+	inner.mu.Lock()
+	for key, entry := range inner.cache {
+		entry.at = time.Now().Add(-2 * time.Minute)
+		inner.cache[key] = entry
+	}
+	inner.mu.Unlock()
+	for _, respond := range []http.HandlerFunc{
+		failure(429, "RATE_LIMITED", "slow down", "Retry-After", "30"),
+		failure(503, "SERVICE_UNAVAILABLE", "later"),
+	} {
+		fake.setRespond(respond)
+		before := len(fake.seen())
+		recorder := call(h, "GET", "/events")
+		if recorder.Code != 200 || recorder.Body.String() != first.Body.String() {
+			t.Errorf("stale answer not served: %d %s", recorder.Code, recorder.Body)
+		}
+		if len(fake.seen()) != before+1 {
+			t.Error("Riung was not asked again after the TTL")
+		}
+	}
+
+	// Nothing cached for this page: 503 with Retry-After.
+	fake.setRespond(failure(429, "RATE_LIMITED", "slow down", "Retry-After", "30"))
+	recorder := call(h, "GET", "/events?offset=20")
+	wantError(t, recorder, 503, "SERVICE_UNAVAILABLE")
+	if got := recorder.Header().Get("Retry-After"); got != "30" {
+		t.Errorf("Retry-After = %q", got)
+	}
+	fake.setRespond(failure(503, "SERVICE_UNAVAILABLE", "later"))
+	recorder = call(h, "GET", "/events?offset=40")
+	wantError(t, recorder, 503, "SERVICE_UNAVAILABLE")
+	if recorder.Header().Get("Retry-After") == "" {
+		t.Error("503 without Retry-After")
+	}
+}
+
+func TestHandlerCacheDisabledAndCapped(t *testing.T) {
+	fake, client := newFake(t, success(spaceJSON))
+	h := NewHandler(client, allow, WithCacheTTL(0))
+	call(h, "GET", "/space")
+	call(h, "GET", "/space")
+	if len(fake.seen()) != 2 {
+		t.Errorf("disabled cache: Riung saw %d requests, want 2", len(fake.seen()))
+	}
+
+	capped := NewHandler(client, allow).(*handler)
+	for i := 0; i < maxCacheEntries+10; i++ {
+		capped.store(string(rune('a'+i%26))+strings.Repeat("x", i), []byte("{}"))
+	}
+	if len(capped.cache) > maxCacheEntries {
+		t.Errorf("cache holds %d entries, cap is %d", len(capped.cache), maxCacheEntries)
+	}
+}
+
+func TestHandlerUpstreamRejectionIsAServerFault(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+
+	fake, client := newFake(t, nil)
+	h := NewHandler(client, allow, WithCacheTTL(0))
+	for _, respond := range []http.HandlerFunc{
+		failure(401, "UNAUTHENTICATED", "invalid API key"),
+		failure(403, "INSUFFICIENT_SCOPE", "missing scope"),
+	} {
+		fake.setRespond(respond)
+		wantError(t, call(h, "GET", "/space"), 502, "UPSTREAM_REJECTED")
+	}
+	fake.setRespond(failure(500, "INTERNAL", "boom"))
+	recorder := call(h, "GET", "/space")
+	wantError(t, recorder, 502, "UPSTREAM_ERROR")
+
+	if logged.Len() == 0 {
+		t.Error("the rejection was not logged")
+	}
+	if strings.Contains(logged.String(), "riung_live_") || strings.Contains(recorder.Body.String(), "riung_live_") {
+		t.Errorf("the key leaked: %s", logged.String())
+	}
+}
+
+func TestHandlerOnlyGET(t *testing.T) {
+	fake, client := newFake(t, success(spaceJSON))
+	h := NewHandler(client, allow)
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"} {
+		recorder := call(h, method, "/space")
+		if recorder.Code != 405 || recorder.Header().Get("Allow") != "GET" {
+			t.Errorf("%s: got %d, Allow %q", method, recorder.Code, recorder.Header().Get("Allow"))
+		}
+	}
+	if len(fake.seen()) != 0 {
+		t.Errorf("Riung saw %d requests", len(fake.seen()))
+	}
+}
