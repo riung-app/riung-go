@@ -16,7 +16,8 @@ import (
 const (
 	defaultCacheTTL = 60 * time.Second
 	// staleFor is how long an answer may still be served while Riung answers
-	// 429 or 503.
+	// 429 or 503. It matches the lifetime of the signed image links in posts,
+	// so a stale answer never carries links that expired long ago.
 	staleFor = time.Hour
 	// maxCacheEntries caps the cache. Keys are a fixed route set times the page
 	// parameters, plus item IDs.
@@ -129,7 +130,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveMembership(w, r)
 	case path == "/space":
 		h.serve(w, r, path, nil)
-	case path == "/members" && !h.public, path == "/events", path == "/announcements":
+	case path == "/members" && !h.public, path == "/events", path == "/announcements", path == "/posts":
 		page, ok := pageParams(r)
 		if !ok {
 			writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR",
@@ -137,7 +138,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.serve(w, r, path, &page)
-	case isItemPath(path, "/events/"), isItemPath(path, "/announcements/"):
+	case isItemPath(path, "/events/"), isItemPath(path, "/announcements/"), isItemPath(path, "/posts/"):
 		h.serve(w, r, strings.ToLower(path), nil)
 	default:
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "not found")

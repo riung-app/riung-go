@@ -88,8 +88,12 @@ events, err := client.Events(ctx, riung.PageParams{})
 event, err := client.Event(ctx, eventID)
 announcements, err := client.Announcements(ctx, riung.PageParams{})
 announcement, err := client.Announcement(ctx, announcementID)
+posts, err := client.Posts(ctx, riung.PageParams{}) // scope posts:read
+post, err := client.Post(ctx, postID)
 membership, err := client.LookupMember(ctx, "person@example.com") // scope members:lookup
 ```
+
+`Space`, `Event` and `Announcement` carry `URL`, a link that opens the item in Riung: the Riung app when it is installed, the web page otherwise. It is nil when the space has no public page. Use it as given and open it in the system browser, not in a web view.
 
 Lists return `riung.Page[T]` with `Items`, `Total`, `Limit` and `Offset`. A zero `Limit` means the API default (20); the maximum is 100.
 
@@ -127,12 +131,22 @@ Paths are relative to where the handler is mounted. Every route is `GET`.
 | `/events/{eventId}` | one event | `events:read` |
 | `/announcements?limit=&offset=` | page of announcements | `announcements:read` |
 | `/announcements/{announcementId}` | one announcement | `announcements:read` |
+| `/posts?limit=&offset=` | page of public posts of the space feed | `posts:read` |
+| `/posts/{postId}` | one public post | `posts:read` |
 | `/membership` | whether the signed-in user is a member | `members:lookup` |
 
 - The body is the Riung `results` value itself, without the envelope. Field names are those of the Riung Open API (`snake_case`).
 - A page is `{"items":[...],"total":41,"limit":20,"offset":0}`.
 - `limit` is 1 to 100 (default 20), `offset` is 0 to 100000 (default 0). They are checked before Riung is called.
 - IDs are UUIDs. Anything else is answered 404 without a call to Riung.
+
+## Feed
+
+`/posts` serves the public posts of the space feed, pinned first, then newest. Posts for members only never leave Riung, and replies are counted (`reply_count`), not sent.
+
+- `feed_open` on `/space` says whether the feed is on and open to the public. When it is false, `/posts` answers an empty page; show something else on your home screen, for example upcoming events.
+- `images[].url` is a signed link that stops working about an hour after the answer. Show it, do not store it.
+- A post has no page of its own: its `url` opens the space.
 
 ## Membership of the signed-in user
 

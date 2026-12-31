@@ -78,7 +78,8 @@ func failure(status int, code, message string, headers ...string) http.HandlerFu
 const (
 	spaceJSON = `{"id":"0b9f6a4e-3c1d-4b7a-9a52-6d0c2f1e8a11","slug":"alumni-durisawo","name":"Alumni Durisawo",
 		"summary":"Ikatan alumni.","description":null,"logo_url":null,"cover_image_url":null,"type":"community",
-		"verification_status":"verified","city":"Ponorogo","region":"Jawa Timur","country_code":"ID","timezone":"Asia/Jakarta"}`
+		"verification_status":"verified","city":"Ponorogo","region":"Jawa Timur","country_code":"ID","timezone":"Asia/Jakarta",
+		"url":"https://riung.app/id/entities/alumni-durisawo"}`
 	memberJSON = `{"id":"11111111-1111-4111-8111-111111111111","name":"Raka","roles":["Ketua"],"joined_at":"2024-01-02T03:04:05Z"}`
 	eventJSON  = `{"id":"0b9f6a4e-3c1d-4b7a-9a52-6d0c2f1e8a11","series_id":"22222222-2222-4222-8222-222222222222","title":"Reuni",
 		"summary":null,"description":"Temu kangen","type":"gathering","visibility":"members","timezone":"Asia/Jakarta",
@@ -119,7 +120,8 @@ func TestOperationsDecode(t *testing.T) {
 
 	fake.setRespond(success(spaceJSON))
 	space, err := client.Space(ctx)
-	if err != nil || space.Slug != "alumni-durisawo" || space.Description != nil || *space.City != "Ponorogo" || space.Timezone != "Asia/Jakarta" {
+	if err != nil || space.Slug != "alumni-durisawo" || space.Description != nil || *space.City != "Ponorogo" || space.Timezone != "Asia/Jakarta" ||
+		space.URL == nil || *space.URL != "https://riung.app/id/entities/alumni-durisawo" {
 		t.Fatalf("Space = %+v, %v", space, err)
 	}
 
@@ -139,7 +141,7 @@ func TestOperationsDecode(t *testing.T) {
 	fake.setRespond(success(eventJSON))
 	event, err := client.Event(ctx, eventID)
 	if err != nil || event.Title != "Reuni" || event.Summary != nil || *event.Description != "Temu kangen" ||
-		event.EndsAt.Sub(event.StartsAt) != 3*time.Hour || event.Canceled {
+		event.EndsAt.Sub(event.StartsAt) != 3*time.Hour || event.Canceled || event.URL != nil {
 		t.Fatalf("Event = %+v, %v", event, err)
 	}
 
@@ -619,4 +621,62 @@ func TestHandlerMembershipIsOptIn(t *testing.T) {
 	mustPanic(t, "WithMembership with PublicRead", func() {
 		NewHandler(client, nil, PublicRead(), WithMembership(func(*http.Request) (string, error) { return "", nil }))
 	})
+}
+
+// --- posts ---
+
+const postJSON = `{"id":"44444444-4444-4444-8444-444444444444","body":"Halo alumni","author_name":"Raka","category":null,
+	"pinned":true,"published_at":"2026-12-30T08:00:00Z","images":[{"url":"https://cdn.example/a.jpg?sig=1"}],
+	"reaction_count":3,"reply_count":2,"url":null}`
+
+func TestPosts(t *testing.T) {
+	ctx := context.Background()
+	fake, client := newFake(t, success(page(postJSON)))
+
+	posts, err := client.Posts(ctx, PageParams{Limit: 5, Offset: 10})
+	if err != nil || len(posts.Items) != 1 || posts.Total != 41 {
+		t.Fatalf("Posts = %+v, %v", posts, err)
+	}
+	post := posts.Items[0]
+	if post.AuthorName != "Raka" || post.Category != nil || !post.Pinned || post.ReplyCount != 2 || post.ReactionCount != 3 ||
+		len(post.Images) != 1 || post.Images[0].URL == "" || post.URL != nil || post.PublishedAt.IsZero() {
+		t.Errorf("post = %+v", post)
+	}
+
+	fake.setRespond(success(postJSON))
+	if one, err := client.Post(ctx, post.ID); err != nil || one.Body != "Halo alumni" {
+		t.Errorf("Post = %+v, %v", one, err)
+	}
+	requests := fake.seen()
+	if requests[0].URL.String() != "/open/v1/posts?limit=5&offset=10" || requests[1].URL.String() != "/open/v1/posts/"+post.ID {
+		t.Errorf("URLs = %s, %s", requests[0].URL, requests[1].URL)
+	}
+
+	fake.setRespond(success(`{"id":"0b9f6a4e-3c1d-4b7a-9a52-6d0c2f1e8a11","slug":"s","name":"S","type":"community",
+		"verification_status":"verified","timezone":"Asia/Jakarta","feed_open":true,"url":null}`))
+	if space, err := client.Space(ctx); err != nil || !space.FeedOpen {
+		t.Errorf("Space.FeedOpen = %+v, %v", space, err)
+	}
+}
+
+func TestHandlerPosts(t *testing.T) {
+	fake, client := newFake(t, success(page(postJSON)))
+	// Public posts are served in public mode too.
+	for name, h := range map[string]http.Handler{
+		"authorized": NewHandler(client, allow),
+		"public":     NewHandler(client, nil, PublicRead()),
+	} {
+		fake.setRespond(success(page(postJSON)))
+		if list := call(h, "GET", "/posts?limit=5"); list.Code != 200 || list.Body.String() != page(postJSON) {
+			t.Errorf("%s list: %d %s", name, list.Code, list.Body)
+		}
+		fake.setRespond(success(postJSON))
+		if one := call(h, "GET", "/posts/44444444-4444-4444-8444-444444444444"); one.Code != 200 || one.Body.String() != postJSON {
+			t.Errorf("%s item: %d %s", name, one.Code, one.Body)
+		}
+		wantError(t, call(h, "GET", "/posts?limit=0"), 422, "VALIDATION_ERROR")
+		wantError(t, call(h, "GET", "/posts/not-a-uuid"), 404, "NOT_FOUND")
+	}
+	fake.setRespond(failure(404, "NOT_FOUND", "no such post"))
+	wantError(t, call(NewHandler(client, allow), "GET", "/posts/55555555-5555-4555-8555-555555555555"), 404, "NOT_FOUND")
 }

@@ -129,6 +129,12 @@ type Space struct {
 	Region             *string `json:"region"`
 	CountryCode        *string `json:"country_code"`
 	Timezone           string  `json:"timezone"`
+	// FeedOpen reports whether the feed of the space is on and open to the
+	// public. When false, Posts answers an empty page.
+	FeedOpen bool `json:"feed_open"`
+	// URL opens the space in Riung: the app when installed, the web page
+	// otherwise. Nil when the space has no public page; use it as given.
+	URL *string `json:"url"`
 }
 
 // Member is an active member shown in the space directory. ID is the
@@ -156,6 +162,8 @@ type Event struct {
 	StartsAt      time.Time `json:"starts_at"`
 	EndsAt        time.Time `json:"ends_at"`
 	Canceled      bool      `json:"canceled"`
+	// URL opens the event in Riung; nil when the space has no public page.
+	URL *string `json:"url"`
 }
 
 // Announcement is a general announcement published to all members.
@@ -166,6 +174,31 @@ type Announcement struct {
 	Pinned      bool       `json:"pinned"`
 	PublishedAt *time.Time `json:"published_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
+	// URL opens the space of the announcement in Riung; an announcement has
+	// no page of its own. Nil when the space has no public page.
+	URL *string `json:"url"`
+}
+
+// Post is a public post of the space feed. Replies are counted, not sent.
+type Post struct {
+	ID            string      `json:"id"`
+	Body          string      `json:"body"` // plain text
+	AuthorName    string      `json:"author_name"`
+	Category      *string     `json:"category"`
+	Pinned        bool        `json:"pinned"`
+	PublishedAt   time.Time   `json:"published_at"`
+	Images        []PostImage `json:"images"`
+	ReactionCount int         `json:"reaction_count"`
+	ReplyCount    int         `json:"reply_count"`
+	// URL opens the space of the post in Riung; a post has no page of its
+	// own. Nil when the space has no public page.
+	URL *string `json:"url"`
+}
+
+// PostImage is one image of a post. URL is signed and stops working about an
+// hour after the answer; do not store it.
+type PostImage struct {
+	URL string `json:"url"`
 }
 
 // Space returns the space the key belongs to. Scope: space:read.
@@ -188,6 +221,18 @@ func (c *Client) Events(ctx context.Context, page PageParams) (Page[Event], erro
 // Event returns one scheduled occurrence. Scope: events:read.
 func (c *Client) Event(ctx context.Context, id string) (Event, error) {
 	return decode[Event](c.getByID(ctx, "/events/", id))
+}
+
+// Posts lists the public posts of the space feed, pinned first, then newest.
+// The page is empty when the feed is closed (see Space.FeedOpen).
+// Scope: posts:read.
+func (c *Client) Posts(ctx context.Context, page PageParams) (Page[Post], error) {
+	return decode[Page[Post]](c.get(ctx, "/posts", page.query()))
+}
+
+// Post returns one public post. Scope: posts:read.
+func (c *Client) Post(ctx context.Context, id string) (Post, error) {
+	return decode[Post](c.getByID(ctx, "/posts/", id))
 }
 
 // Announcements lists general announcements, pinned first, then newest.
