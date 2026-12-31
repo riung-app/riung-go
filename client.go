@@ -1,6 +1,6 @@
 // Package riung is the server-side client of the Riung Open API, plus a proxy
-// handler that lets a partner's own apps read Riung data through the partner's
-// backend. The API key stays on the server: it is sent to Riung in the
+// handler that lets a partner's own apps read Riung data, and act as a member,
+// through the partner's backend. The API key stays on the server: it is sent to Riung in the
 // Authorization header only and never appears in a URL, a log line, an error
 // or a response.
 package riung
@@ -190,6 +190,9 @@ type Post struct {
 	Images        []PostImage `json:"images"`
 	ReactionCount int         `json:"reaction_count"`
 	ReplyCount    int         `json:"reply_count"`
+	// Reacted is about the member a read was made for (PostsFor, PostFor);
+	// false otherwise.
+	Reacted bool `json:"reacted"`
 	// URL opens the space of the post in Riung; a post has no page of its
 	// own. Nil when the space has no public page.
 	URL *string `json:"url"`
@@ -235,6 +238,116 @@ func (c *Client) Post(ctx context.Context, id string) (Post, error) {
 	return decode[Post](c.getByID(ctx, "/posts/", id))
 }
 
+// PostsFor is Posts with Reacted filled for the member with that email.
+// Scopes: posts:read and posts:write. An email that is no member reads as
+// nobody. The email travels in a header, never in a URL.
+func (c *Client) PostsFor(ctx context.Context, email string, page PageParams) (Page[Post], error) {
+	return decode[Page[Post]](c.do(ctx, http.MethodGet, "/posts", page.query(), nil, email))
+}
+
+// PostFor is Post with Reacted filled for the member with that email.
+func (c *Client) PostFor(ctx context.Context, email, id string) (Post, error) {
+	if !isUUID(id) {
+		return Post{}, notUUID()
+	}
+	return decode[Post](c.do(ctx, http.MethodGet, "/posts/"+id, nil, nil, email))
+}
+
+// Reply is one published reply to a public post. ParentID is set on a reply
+// to another reply. There is no account ID of the author.
+type Reply struct {
+	ID         string    `json:"id"`
+	ParentID   *string   `json:"parent_id"`
+	Body       string    `json:"body"` // plain text
+	AuthorName string    `json:"author_name"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// Replies lists the published replies of one public post, oldest first.
+// Scope: posts:read.
+func (c *Client) Replies(ctx context.Context, postID string, page PageParams) (Page[Reply], error) {
+	if !isUUID(postID) {
+		return Page[Reply]{}, notUUID()
+	}
+	return decode[Page[Reply]](c.get(ctx, "/posts/"+postID+"/replies", page.query()))
+}
+
+// Receipt answers a post or reply written through the API.
+type Receipt struct {
+	ID string `json:"id"`
+	// Status is "published", or "pending_review" in a space that reviews
+	// first: the item is in no list until a manager approves it.
+	Status string `json:"status"`
+}
+
+// Reaction is the state of a post after a member reacted or took it back.
+type Reaction struct {
+	Reacted       bool `json:"reacted"`
+	ReactionCount int  `json:"reaction_count"`
+}
+
+// The methods below act as a member. Scope: posts:write (Join: members:join),
+// which Riung grants per space on request.
+//
+// The key names you, not the person, so each call names the person by email.
+// Pass only the email of the person signed in to your own app, only an email
+// you have verified, and only for an action that person asked for: the
+// result appears in Riung under that person's name. Riung acts as the active
+// member whose account verified the same email (ErrNotMember otherwise), and
+// the rules of the space apply as in the Riung app (ErrForbidden when the
+// space does not let that member do it).
+
+// CreatePost publishes a public post. requestID, a UUID of your own or "",
+// makes a retry safe: the same ID never publishes twice.
+func (c *Client) CreatePost(ctx context.Context, email, body, requestID string) (Receipt, error) {
+	return decode[Receipt](c.write(ctx, http.MethodPost, "/posts", writeBody{Email: email, Body: &body, RequestID: requestID}))
+}
+
+// CreateReply replies to a public post.
+func (c *Client) CreateReply(ctx context.Context, email, postID, body, requestID string) (Receipt, error) {
+	if !isUUID(postID) {
+		return Receipt{}, notUUID()
+	}
+	return decode[Receipt](c.write(ctx, http.MethodPost, "/posts/"+postID+"/replies", writeBody{Email: email, Body: &body, RequestID: requestID}))
+}
+
+// SetReaction reacts to a public post, or takes the reaction back. Sending
+// the same state twice changes nothing.
+func (c *Client) SetReaction(ctx context.Context, email, postID string, reacted bool) (Reaction, error) {
+	if !isUUID(postID) {
+		return Reaction{}, notUUID()
+	}
+	return decode[Reaction](c.write(ctx, http.MethodPut, "/posts/"+postID+"/reaction", writeBody{Email: email, Reacted: &reacted}))
+}
+
+// Join adds the Riung account that verified the email to the space, when the
+// space is open to join. It never creates an account: ErrNoAccount tells the
+// person to create one on Riung first, and so reveals whether an email is on
+// Riung. ErrJoinNotOpen: the space admits by approval or invitation, or is
+// full. A person who is already a member gets the same answer as a new one.
+func (c *Client) Join(ctx context.Context, email string) (Membership, error) {
+	return decode[Membership](c.write(ctx, http.MethodPost, "/members/join", writeBody{Email: email}))
+}
+
+type writeBody struct {
+	Email     string  `json:"email"`
+	Body      *string `json:"body,omitempty"`
+	Reacted   *bool   `json:"reacted,omitempty"`
+	RequestID string  `json:"request_id,omitempty"`
+}
+
+func (c *Client) write(ctx context.Context, method, path string, body writeBody) (json.RawMessage, error) {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("riung: %w", err)
+	}
+	return c.do(ctx, method, path, nil, payload, "")
+}
+
+func notUUID() error {
+	return &Error{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "id is not a UUID"}
+}
+
 // Announcements lists general announcements, pinned first, then newest.
 // Scope: announcements:read.
 func (c *Client) Announcements(ctx context.Context, page PageParams) (Page[Announcement], error) {
@@ -271,7 +384,7 @@ func (c *Client) lookupMember(ctx context.Context, email string) (json.RawMessag
 	if err != nil {
 		return nil, fmt.Errorf("riung: %w", err)
 	}
-	return c.do(ctx, http.MethodPost, "/members/lookup", nil, body)
+	return c.do(ctx, http.MethodPost, "/members/lookup", nil, body, "")
 }
 
 // RateLimit is the quota state of the key, as of the last answer.
@@ -315,7 +428,7 @@ func decode[T any](raw json.RawMessage, err error) (T, error) {
 // nothing but a UUID is ever placed in an upstream path.
 func (c *Client) getByID(ctx context.Context, prefix, id string) (json.RawMessage, error) {
 	if !isUUID(id) {
-		return nil, &Error{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "id is not a UUID"}
+		return nil, notUUID()
 	}
 	return c.get(ctx, prefix+id, nil)
 }
@@ -340,14 +453,14 @@ func isUUID(id string) bool {
 }
 
 func (c *Client) get(ctx context.Context, path string, query url.Values) (json.RawMessage, error) {
-	return c.do(ctx, http.MethodGet, path, query, nil)
+	return c.do(ctx, http.MethodGet, path, query, nil, "")
 }
 
 // do performs one request under /open/v1 and returns the `results` value of
 // the envelope. Every request is built from scratch: only the key, in the
-// Authorization header, the given query and the given JSON body leave this
-// process.
-func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte) (json.RawMessage, error) {
+// Authorization header, the given query, the given JSON body and, when set,
+// userEmail in the Riung-User-Email header leave this process.
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte, userEmail string) (json.RawMessage, error) {
 	target := c.baseURL + "/open/v1" + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
@@ -364,6 +477,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	request.Header.Set("Accept", "application/json")
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
+	}
+	if userEmail != "" {
+		request.Header.Set("Riung-User-Email", userEmail)
 	}
 
 	response, err := c.http.Do(request)
@@ -446,15 +562,29 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("riung: %d %s: %s", e.Status, e.Code, e.Message)
 }
 
-// Is reports whether target is the Err* value of this error's HTTP status.
+// Is reports whether target is the Err* value of this error's HTTP status
+// and, where one status has several meanings, its code.
 func (e *Error) Is(target error) bool {
 	switch target {
 	case ErrUnauthenticated:
 		return e.Status == http.StatusUnauthorized
+	case ErrNotMember:
+		return e.Code == "NOT_A_MEMBER"
+	case ErrForbidden:
+		return e.Code == "FORBIDDEN"
 	case ErrInsufficientScope:
-		return e.Status == http.StatusForbidden
+		// Every other 403 is about the key: its scope or its access.
+		return e.Status == http.StatusForbidden && e.Code != "NOT_A_MEMBER" && e.Code != "FORBIDDEN"
+	case ErrNoAccount:
+		return e.Code == "ACCOUNT_NOT_FOUND"
 	case ErrNotFound:
-		return e.Status == http.StatusNotFound
+		return e.Status == http.StatusNotFound && e.Code != "ACCOUNT_NOT_FOUND"
+	case ErrJoinNotOpen:
+		return e.Code == "JOIN_NOT_OPEN"
+	case ErrContentRejected:
+		return e.Code == "CONTENT_REJECTED"
+	case ErrInvalid:
+		return e.Status == http.StatusUnprocessableEntity && e.Code != "CONTENT_REJECTED"
 	case ErrRateLimited:
 		return e.Status == http.StatusTooManyRequests
 	case ErrUnavailable:
@@ -470,4 +600,12 @@ var (
 	ErrNotFound          = errors.New("riung: not found")           // 404
 	ErrRateLimited       = errors.New("riung: rate limited")        // 429: see Error.RetryAfter
 	ErrUnavailable       = errors.New("riung: service unavailable") // 503
+
+	// Answers to acting as a member.
+	ErrNotMember       = errors.New("riung: not a member")           // 403 NOT_A_MEMBER: no active member verified the email
+	ErrForbidden       = errors.New("riung: not allowed")            // 403 FORBIDDEN: the space does not let this member do it
+	ErrNoAccount       = errors.New("riung: no account")             // 404 ACCOUNT_NOT_FOUND: Join for an email without an account
+	ErrJoinNotOpen     = errors.New("riung: space not open to join") // 409 JOIN_NOT_OPEN
+	ErrContentRejected = errors.New("riung: content rejected")       // 422 CONTENT_REJECTED: refused by content screening
+	ErrInvalid         = errors.New("riung: invalid request")        // 422: empty or too long text, bad page
 )

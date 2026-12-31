@@ -680,3 +680,231 @@ func TestHandlerPosts(t *testing.T) {
 	fake.setRespond(failure(404, "NOT_FOUND", "no such post"))
 	wantError(t, call(NewHandler(client, allow), "GET", "/posts/55555555-5555-4555-8555-555555555555"), 404, "NOT_FOUND")
 }
+
+// --- member actions ---
+
+const postID = "44444444-4444-4444-8444-444444444444"
+
+// sent is one request as Riung received it.
+type sent struct{ method, path, body, user string }
+
+// recorder answers every request with results and keeps what it received.
+func recorder(results string, seen *[]sent, mu *sync.Mutex) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		*seen = append(*seen, sent{r.Method, r.URL.String(), string(raw), r.Header.Get("Riung-User-Email")})
+		mu.Unlock()
+		success(results)(w, r)
+	}
+}
+
+func TestMemberActions(t *testing.T) {
+	ctx := context.Background()
+	var seen []sent
+	var mu sync.Mutex
+	fake, client := newFake(t, recorder(`{"id":"`+postID+`","status":"pending_review"}`, &seen, &mu))
+
+	receipt, err := client.CreatePost(ctx, "raka@example.com", "Halo", "55555555-5555-4555-8555-555555555555")
+	if err != nil || receipt.ID != postID || receipt.Status != "pending_review" {
+		t.Fatalf("CreatePost = %+v, %v", receipt, err)
+	}
+	if _, err := client.CreateReply(ctx, "raka@example.com", postID, "Hadir", ""); err != nil {
+		t.Fatalf("CreateReply: %v", err)
+	}
+	fake.setRespond(recorder(`{"reacted":false,"reaction_count":2}`, &seen, &mu))
+	if reaction, err := client.SetReaction(ctx, "raka@example.com", postID, false); err != nil || reaction.Reacted || reaction.ReactionCount != 2 {
+		t.Fatalf("SetReaction = %+v, %v", reaction, err)
+	}
+	fake.setRespond(recorder(memberAnswer, &seen, &mu))
+	if joined, err := client.Join(ctx, "raka@example.com"); err != nil || !joined.IsMember {
+		t.Fatalf("Join = %+v, %v", joined, err)
+	}
+	fake.setRespond(recorder(page(`{"id":"66666666-6666-4666-8666-666666666666","parent_id":null,"body":"Hadir","author_name":"Ayu","created_at":"2026-12-30T09:00:00Z"}`), &seen, &mu))
+	if replies, err := client.Replies(ctx, postID, PageParams{Limit: 5}); err != nil || len(replies.Items) != 1 || replies.Items[0].AuthorName != "Ayu" {
+		t.Fatalf("Replies = %+v, %v", replies, err)
+	}
+	fake.setRespond(recorder(page(strings.Replace(postJSON, `"url":null`, `"reacted":true,"url":null`, 1)), &seen, &mu))
+	if posts, err := client.PostsFor(ctx, "raka@example.com", PageParams{Limit: 5}); err != nil || !posts.Items[0].Reacted {
+		t.Fatalf("PostsFor = %+v, %v", posts, err)
+	}
+
+	want := []sent{
+		{"POST", "/open/v1/posts", `{"email":"raka@example.com","body":"Halo","request_id":"55555555-5555-4555-8555-555555555555"}`, ""},
+		{"POST", "/open/v1/posts/" + postID + "/replies", `{"email":"raka@example.com","body":"Hadir"}`, ""},
+		// reacted:false is sent, not dropped.
+		{"PUT", "/open/v1/posts/" + postID + "/reaction", `{"email":"raka@example.com","reacted":false}`, ""},
+		{"POST", "/open/v1/members/join", `{"email":"raka@example.com"}`, ""},
+		{"GET", "/open/v1/posts/" + postID + "/replies?limit=5", "", ""},
+		// The viewer travels in a header, never in the URL.
+		{"GET", "/open/v1/posts?limit=5", "", "raka@example.com"},
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("Riung saw %d requests, want %d: %+v", len(seen), len(want), seen)
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Errorf("request %d = %+v, want %+v", i, seen[i], want[i])
+		}
+	}
+
+	// Nothing but a UUID is placed in a path.
+	if _, err := client.SetReaction(ctx, "raka@example.com", "../space", true); !errors.Is(err, ErrNotFound) || len(seen) != len(want) {
+		t.Errorf("bad id: err = %v, requests %d", err, len(seen))
+	}
+}
+
+func TestMemberActionErrorsAreTyped(t *testing.T) {
+	cases := []struct {
+		status   int
+		code     string
+		is       error
+		isNot    error
+		describe string
+	}{
+		{403, "NOT_A_MEMBER", ErrNotMember, ErrInsufficientScope, "a person, not the key"},
+		{403, "FORBIDDEN", ErrForbidden, ErrInsufficientScope, "a rule of the space, not the key"},
+		{403, "INSUFFICIENT_SCOPE", ErrInsufficientScope, ErrNotMember, "the key"},
+		{404, "ACCOUNT_NOT_FOUND", ErrNoAccount, ErrNotFound, "no account, not a missing item"},
+		{404, "NOT_FOUND", ErrNotFound, ErrNoAccount, "a missing item"},
+		{409, "JOIN_NOT_OPEN", ErrJoinNotOpen, ErrNotFound, "a closed space"},
+		{422, "CONTENT_REJECTED", ErrContentRejected, ErrInvalid, "screening, not a bad body"},
+		{422, "VALIDATION_ERROR", ErrInvalid, ErrContentRejected, "a bad body"},
+	}
+	for _, tc := range cases {
+		_, client := newFake(t, failure(tc.status, tc.code, "refused"))
+		_, err := client.CreatePost(context.Background(), "raka@example.com", "Halo", "")
+		if !errors.Is(err, tc.is) || errors.Is(err, tc.isNot) {
+			t.Errorf("%d %s (%s): err = %v", tc.status, tc.code, tc.describe, err)
+		}
+	}
+}
+
+func TestHandlerMemberActions(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+
+	var seen []sent
+	var mu sync.Mutex
+	fake, client := newFake(t, recorder(`{"id":"`+postID+`","status":"published"}`, &seen, &mu))
+	emailOf := func(r *http.Request) (string, error) {
+		switch r.Header.Get("X-Test-Session") {
+		case "raka":
+			return " Raka@Example.com ", nil
+		case "no-email":
+			return "", nil
+		}
+		return "", errors.New("no session")
+	}
+	h := NewHandler(client, allow, WithMembership(emailOf), WithMemberActions())
+	post := func(method, target, body string, headers ...string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, target, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json; charset=utf-8")
+		for i := 0; i+1 < len(headers); i += 2 {
+			request.Header.Set(headers[i], headers[i+1])
+		}
+		response := httptest.NewRecorder()
+		h.ServeHTTP(response, request)
+		return response
+	}
+
+	// The email comes from the session; one the app sends is refused, not used.
+	if created := post("POST", "/posts", `{"body":"Halo"}`, "X-Test-Session", "raka"); created.Code != 200 || !strings.Contains(created.Body.String(), `"status":"published"`) {
+		t.Fatalf("post: %d %s", created.Code, created.Body)
+	}
+	wantError(t, post("POST", "/posts", `{"body":"Halo","email":"victim@example.com"}`, "X-Test-Session", "raka"), 422, "VALIDATION_ERROR")
+	post("POST", "/posts/"+postID+"/replies", `{"body":"Hadir"}`, "X-Test-Session", "raka")
+	post("PUT", "/posts/"+postID+"/reaction", `{"reacted":true}`, "X-Test-Session", "raka")
+	post("POST", "/join", `{}`, "X-Test-Session", "raka")
+	want := []sent{
+		{"POST", "/open/v1/posts", `{"email":"raka@example.com","body":"Halo"}`, ""},
+		{"POST", "/open/v1/posts/" + postID + "/replies", `{"email":"raka@example.com","body":"Hadir"}`, ""},
+		{"PUT", "/open/v1/posts/" + postID + "/reaction", `{"email":"raka@example.com","reacted":true}`, ""},
+		{"POST", "/open/v1/members/join", `{"email":"raka@example.com"}`, ""},
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("Riung saw %d requests, want %d: %+v", len(seen), len(want), seen)
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Errorf("request %d = %+v, want %+v", i, seen[i], want[i])
+		}
+	}
+
+	// Refused before Riung is asked.
+	wantError(t, post("POST", "/posts", `{"body":"Halo"}`), 401, "UNAUTHENTICATED")
+	wantError(t, post("POST", "/posts", `{"body":"Halo"}`, "X-Test-Session", "no-email"), 403, "NOT_A_MEMBER")
+	wantError(t, post("POST", "/posts", `{}`, "X-Test-Session", "raka"), 422, "VALIDATION_ERROR")
+	wantError(t, post("PUT", "/posts/"+postID+"/reaction", `{}`, "X-Test-Session", "raka"), 422, "VALIDATION_ERROR")
+	wantError(t, post("POST", "/posts", `{"body":"Halo","request_id":"x"}`, "X-Test-Session", "raka"), 422, "VALIDATION_ERROR")
+	// A plain HTML form cannot send JSON.
+	wantError(t, post("POST", "/posts", `body=Halo`, "X-Test-Session", "raka", "Content-Type", "application/x-www-form-urlencoded"), 415, "UNSUPPORTED_MEDIA_TYPE")
+	wantError(t, post("POST", "/posts/not-a-uuid/replies", `{"body":"Hadir"}`, "X-Test-Session", "raka"), 405, "METHOD_NOT_ALLOWED")
+	wantError(t, post("DELETE", "/posts/"+postID, ``, "X-Test-Session", "raka"), 405, "METHOD_NOT_ALLOWED")
+	if len(seen) != len(want) {
+		t.Fatalf("a refused action reached Riung: %+v", seen[len(want):])
+	}
+
+	// Answers about the person pass through; a key fault is a server fault.
+	for code, status := range map[string]int{"NOT_A_MEMBER": 403, "FORBIDDEN": 403, "ACCOUNT_NOT_FOUND": 404, "JOIN_NOT_OPEN": 409, "CONTENT_REJECTED": 422} {
+		fake.setRespond(failure(status, code, "refused"))
+		wantError(t, post("POST", "/join", `{}`, "X-Test-Session", "raka"), status, code)
+	}
+	fake.setRespond(failure(403, "INSUFFICIENT_SCOPE", "missing scope"))
+	wantError(t, post("POST", "/posts", `{"body":"Halo"}`, "X-Test-Session", "raka"), 502, "UPSTREAM_REJECTED")
+	fake.setRespond(failure(429, "RATE_LIMITED", "slow down", "Retry-After", "7"))
+	limited := post("POST", "/posts", `{"body":"Halo"}`, "X-Test-Session", "raka")
+	wantError(t, limited, 503, "SERVICE_UNAVAILABLE")
+	if limited.Header().Get("Retry-After") != "7" {
+		t.Errorf("Retry-After = %q", limited.Header().Get("Retry-After"))
+	}
+	if strings.Contains(strings.ToLower(logged.String()), "raka@example.com") || strings.Contains(logged.String(), "riung_live_") {
+		t.Errorf("log = %q", logged.String())
+	}
+}
+
+func TestHandlerMemberActionsFeed(t *testing.T) {
+	var seen []sent
+	var mu sync.Mutex
+	fake, client := newFake(t, recorder(page(postJSON), &seen, &mu))
+	emailOf := func(r *http.Request) (string, error) { return r.Header.Get("X-Test-Session") + "@example.com", nil }
+	h := NewHandler(client, allow, WithMembership(emailOf), WithMemberActions())
+
+	// The feed is read, and cached, per user: `reacted` differs between them.
+	for _, user := range []string{"raka", "ayu", "raka"} {
+		if list := call(h, "GET", "/posts?limit=5", "X-Test-Session", user); list.Code != 200 {
+			t.Fatalf("%s: %d %s", user, list.Code, list.Body)
+		}
+	}
+	if len(seen) != 2 || seen[0].user != "raka@example.com" || seen[1].user != "ayu@example.com" || seen[0].path != "/open/v1/posts?limit=5" {
+		t.Fatalf("feed requests = %+v", seen)
+	}
+	// Replies are the same for everyone.
+	call(h, "GET", "/posts/"+postID+"/replies", "X-Test-Session", "raka")
+	call(h, "GET", "/posts/"+postID+"/replies", "X-Test-Session", "ayu")
+	if len(seen) != 3 || seen[2].path != "/open/v1/posts/"+postID+"/replies?limit=20" || seen[2].user != "" {
+		t.Fatalf("replies requests = %+v", seen[2:])
+	}
+
+	// A change is visible at once: the cache is dropped.
+	fake.setRespond(recorder(`{"reacted":true,"reaction_count":4}`, &seen, &mu))
+	request := httptest.NewRequest("PUT", "/posts/"+postID+"/reaction", strings.NewReader(`{"reacted":true}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Test-Session", "raka")
+	h.ServeHTTP(httptest.NewRecorder(), request)
+	fake.setRespond(recorder(page(postJSON), &seen, &mu))
+	call(h, "GET", "/posts?limit=5", "X-Test-Session", "raka")
+	if len(seen) != 5 {
+		t.Fatalf("after a write the feed was served from the cache: %d requests", len(seen))
+	}
+
+	// Without the option nothing changes: no write route, no viewer.
+	plain := NewHandler(client, allow, WithMembership(emailOf))
+	wantError(t, call(plain, "POST", "/posts", "X-Test-Session", "raka"), 405, "METHOD_NOT_ALLOWED")
+	call(plain, "GET", "/posts?limit=7", "X-Test-Session", "raka")
+	if last := seen[len(seen)-1]; last.user != "" {
+		t.Errorf("viewer sent without WithMemberActions: %+v", last)
+	}
+	mustPanic(t, "WithMemberActions without WithMembership", func() { NewHandler(client, allow, WithMemberActions()) })
+}

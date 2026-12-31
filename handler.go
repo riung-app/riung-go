@@ -58,11 +58,31 @@ func WithMembership(emailOf func(*http.Request) (string, error)) HandlerOption {
 	return func(h *handler) { h.emailOf = emailOf }
 }
 
+// WithMemberActions lets the signed-in user act as a member of the space:
+// read replies with their own reactions marked, post, reply, react and join.
+// It serves POST /posts, POST /posts/{id}/replies, PUT /posts/{id}/reaction
+// and POST /join, and marks `reacted` in GET /posts for that user.
+//
+// It needs WithMembership: every action is done for the email that emailOf
+// returns for the request, so the same rule holds and matters more: take the
+// email from your own session, never from the app, and only an email you
+// verified. What a user does here appears in Riung under that person's name.
+//
+// The API key needs posts:write, and members:join for POST /join. These
+// routes change data: if your sessions are cookies, protect them against
+// cross-site requests. The proxy only accepts a JSON body, which a plain HTML
+// form cannot send. Riung allows 60 writes per key per minute; limit each
+// user on your side.
+func WithMemberActions() HandlerOption {
+	return func(h *handler) { h.actions = true }
+}
+
 type handler struct {
 	client    *Client
 	authorize func(*http.Request) error
 	emailOf   func(*http.Request) (string, error)
 	public    bool
+	actions   bool
 	ttl       time.Duration
 
 	// Per-process cache: each instance of the partner's server keeps its own.
@@ -100,6 +120,8 @@ func NewHandler(client *Client, authorize func(*http.Request) error, options ...
 		panic("riung: pass either an authorize function or riung.PublicRead(), not both")
 	case h.emailOf != nil && h.public:
 		panic("riung: WithMembership needs a signed-in user and cannot be combined with riung.PublicRead()")
+	case h.actions && h.emailOf == nil:
+		panic("riung: WithMemberActions needs riung.WithMembership to know who acts")
 	}
 	return h
 }
@@ -112,13 +134,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		header.Set("Cache-Control", "no-store")
 	}
 
-	if r.Method != http.MethodGet {
+	write := h.actions && isWrite(r.Method, r.URL.Path)
+	if r.Method != http.MethodGet && !write {
 		header.Set("Allow", http.MethodGet)
-		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "only GET is supported")
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
 		return
 	}
 	if !h.public && h.authorize(r) != nil {
 		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "sign in to continue")
+		return
+	}
+	if write {
+		h.serveWrite(w, r)
 		return
 	}
 
@@ -130,14 +157,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveMembership(w, r)
 	case path == "/space":
 		h.serve(w, r, path, nil)
-	case path == "/members" && !h.public, path == "/events", path == "/announcements", path == "/posts":
+	case h.actions && (path == "/posts" || isItemPath(path, "/posts/")):
+		h.servePostsFor(w, r)
+	case path == "/members" && !h.public, path == "/events", path == "/announcements", path == "/posts", isRepliesPath(path):
 		page, ok := pageParams(r)
 		if !ok {
 			writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR",
 				"limit must be 1 to 100 and offset 0 to 100000")
 			return
 		}
-		h.serve(w, r, path, &page)
+		h.serve(w, r, strings.ToLower(path), &page)
 	case isItemPath(path, "/events/"), isItemPath(path, "/announcements/"), isItemPath(path, "/posts/"):
 		h.serve(w, r, strings.ToLower(path), nil)
 	default:
@@ -147,6 +176,24 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func isItemPath(path, prefix string) bool {
 	return strings.HasPrefix(path, prefix) && isUUID(path[len(prefix):])
+}
+
+// isRepliesPath: /posts/{uuid}/replies.
+func isRepliesPath(path string) bool {
+	id, found := strings.CutSuffix(path, "/replies")
+	return found && isItemPath(id, "/posts/")
+}
+
+// isWrite reports whether the request is one of the member actions.
+func isWrite(method, path string) bool {
+	switch method {
+	case http.MethodPost:
+		return path == "/posts" || path == "/join" || isRepliesPath(path)
+	case http.MethodPut:
+		id, found := strings.CutSuffix(path, "/reaction")
+		return found && isItemPath(id, "/posts/")
+	}
+	return false
 }
 
 // pageParams reads limit and offset, applying the API defaults.
@@ -183,18 +230,158 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, path string, pag
 	})
 }
 
+// userEmail is the email of the user behind the request, from the partner's
+// own session. ok is false once the answer (401) has been written.
+func (h *handler) userEmail(w http.ResponseWriter, r *http.Request) (email string, ok bool) {
+	email, err := h.emailOf(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "sign in to continue")
+		return "", false
+	}
+	return strings.ToLower(strings.TrimSpace(email)), true
+}
+
+// servePostsFor serves the feed, or one post, with the reactions of the
+// signed-in user marked. The answer is cached per user.
+func (h *handler) servePostsFor(w http.ResponseWriter, r *http.Request) {
+	email, ok := h.userEmail(w, r)
+	if !ok {
+		return
+	}
+	path := strings.ToLower(r.URL.Path)
+	var query url.Values
+	key := path
+	if path == "/posts" {
+		page, valid := pageParams(r)
+		if !valid {
+			writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR",
+				"limit must be 1 to 100 and offset 0 to 100000")
+			return
+		}
+		key += "?limit=" + strconv.Itoa(page.Limit) + "&offset=" + strconv.Itoa(page.Offset)
+		query = page.query()
+	}
+	sum := sha256.Sum256([]byte(email))
+	h.respond(w, key+"#"+string(sum[:]), path, func() (json.RawMessage, error) {
+		return h.client.do(r.Context(), http.MethodGet, path, query, nil, email)
+	})
+}
+
+// maxWriteBody fits the longest post (5000 characters) in any script.
+const maxWriteBody = 32 << 10
+
+// serveWrite does one member action for the signed-in user. Of the incoming
+// request only the text, the reaction state and the request ID go upstream;
+// the email comes from the partner's session.
+func (h *handler) serveWrite(w http.ResponseWriter, r *http.Request) {
+	email, ok := h.userEmail(w, r)
+	if !ok {
+		return
+	}
+	if mediaType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";"); strings.TrimSpace(mediaType) != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "send a JSON body")
+		return
+	}
+	var input struct {
+		Body      *string `json:"body"`
+		Reacted   *bool   `json:"reacted"`
+		RequestID string  `json:"request_id"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxWriteBody))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&input) != nil || (input.RequestID != "" && !isUUID(input.RequestID)) {
+		writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid body")
+		return
+	}
+	if email == "" {
+		// A user without a verified email is nobody on Riung.
+		writeError(w, http.StatusForbidden, "NOT_A_MEMBER", "join the space first")
+		return
+	}
+
+	path := strings.ToLower(r.URL.Path)
+	body := writeBody{Email: email, RequestID: input.RequestID}
+	upstream := path
+	switch {
+	case path == "/join":
+		upstream, body.RequestID = "/members/join", ""
+	case strings.HasSuffix(path, "/reaction"):
+		if input.Reacted == nil {
+			writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "reacted is required")
+			return
+		}
+		body.Reacted, body.RequestID = input.Reacted, ""
+	default:
+		if input.Body == nil {
+			writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "body is required")
+			return
+		}
+		body.Body = input.Body
+	}
+	result, err := h.client.write(r.Context(), r.Method, upstream, body)
+	if err != nil {
+		h.writeFailure(w, path, err)
+		return
+	}
+	// ponytail: any change empties the whole cache, so every user reads the
+	// new state at once; drop only the entries of that post if writes become
+	// frequent enough to hurt the Riung quota.
+	h.mu.Lock()
+	clear(h.cache)
+	h.mu.Unlock()
+	w.Write(result)
+}
+
+// writeFailure maps a refused member action. Answers about the person or the
+// text pass through with their code; the rest are faults of the server.
+func (h *handler) writeFailure(w http.ResponseWriter, logPath string, err error) {
+	var apiError *Error
+	if !errors.As(err, &apiError) {
+		log.Printf("riung: request for %s failed: %v", logPath, err)
+		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "the server could not reach Riung")
+		return
+	}
+	switch {
+	case errors.Is(err, ErrNotMember):
+		writeError(w, http.StatusForbidden, "NOT_A_MEMBER", "join the space first")
+	case errors.Is(err, ErrForbidden):
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "the space does not allow this")
+	case errors.Is(err, ErrNoAccount):
+		writeError(w, http.StatusNotFound, "ACCOUNT_NOT_FOUND", "create a Riung account with this email first")
+	case errors.Is(err, ErrNotFound):
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "not found")
+	case errors.Is(err, ErrJoinNotOpen):
+		writeError(w, http.StatusConflict, "JOIN_NOT_OPEN", "the space is not open to join")
+	case errors.Is(err, ErrContentRejected):
+		writeError(w, http.StatusUnprocessableEntity, "CONTENT_REJECTED", "the text was refused")
+	case errors.Is(err, ErrInvalid):
+		writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid body")
+	case errors.Is(err, ErrRateLimited), errors.Is(err, ErrUnavailable):
+		wait := int(apiError.RetryAfter.Seconds())
+		if wait < 1 {
+			wait = 60
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(wait))
+		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "try again later")
+	case errors.Is(err, ErrUnauthenticated), errors.Is(err, ErrInsufficientScope):
+		log.Printf("riung: the API key was rejected on %s: check RIUNG_API_KEY and its scopes (posts:write, members:join): %v", logPath, err)
+		writeError(w, http.StatusBadGateway, "UPSTREAM_REJECTED", "the server could not write to Riung")
+	default:
+		log.Printf("riung: request for %s failed: %v", logPath, err)
+		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "the server could not write to Riung")
+	}
+}
+
 const notMember = `{"member":false,"membership":null}`
 
 // serveMembership answers for the email the partner's own session gives,
 // never for one named by the app. The email is sent to Riung in a request
 // body and is kept out of URLs, log lines and cache keys.
 func (h *handler) serveMembership(w http.ResponseWriter, r *http.Request) {
-	email, err := h.emailOf(r)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "sign in to continue")
+	email, ok := h.userEmail(w, r)
+	if !ok {
 		return
 	}
-	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
 		w.Write([]byte(notMember))
 		return

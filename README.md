@@ -91,6 +91,14 @@ announcement, err := client.Announcement(ctx, announcementID)
 posts, err := client.Posts(ctx, riung.PageParams{}) // scope posts:read
 post, err := client.Post(ctx, postID)
 membership, err := client.LookupMember(ctx, "person@example.com") // scope members:lookup
+
+// Acting as a member (scope posts:write; Join: members:join). See "Acting as a member".
+replies, err := client.Replies(ctx, postID, riung.PageParams{})
+mine, err := client.PostsFor(ctx, email, riung.PageParams{}) // Reacted filled for that member
+receipt, err := client.CreatePost(ctx, email, "Halo", requestID)
+receipt, err = client.CreateReply(ctx, email, postID, "Hadir", requestID)
+reaction, err := client.SetReaction(ctx, email, postID, true)
+membership, err = client.Join(ctx, email)
 ```
 
 `Space`, `Event` and `Announcement` carry `URL`, a link that opens the item in Riung: the Riung app when it is installed, the web page otherwise. It is nil when the space has no public page. Use it as given and open it in the system browser, not in a web view.
@@ -121,7 +129,7 @@ Options: `riung.WithBaseURL(url)`, `riung.WithHTTPClient(httpClient)` (default: 
 
 ## Proxy routes
 
-Paths are relative to where the handler is mounted. Every route is `GET`.
+Paths are relative to where the handler is mounted. Every route is `GET`, except the member actions below.
 
 | Route | Answer (status 200) | Riung scope |
 | --- | --- | --- |
@@ -133,6 +141,7 @@ Paths are relative to where the handler is mounted. Every route is `GET`.
 | `/announcements/{announcementId}` | one announcement | `announcements:read` |
 | `/posts?limit=&offset=` | page of public posts of the space feed | `posts:read` |
 | `/posts/{postId}` | one public post | `posts:read` |
+| `/posts/{postId}/replies?limit=&offset=` | page of published replies, oldest first | `posts:read` |
 | `/membership` | whether the signed-in user is a member | `members:lookup` |
 
 - The body is the Riung `results` value itself, without the envelope. Field names are those of the Riung Open API (`snake_case`).
@@ -142,7 +151,7 @@ Paths are relative to where the handler is mounted. Every route is `GET`.
 
 ## Feed
 
-`/posts` serves the public posts of the space feed, pinned first, then newest. Posts for members only never leave Riung, and replies are counted (`reply_count`), not sent.
+`/posts` serves the public posts of the space feed, pinned first, then newest. Posts for members only never leave Riung. `/posts/{postId}/replies` serves the published replies of one public post; a reply carries the author's name only.
 
 - `feed_open` on `/space` says whether the feed is on and open to the public. When it is false, `/posts` answers an empty page; show something else on your home screen, for example upcoming events.
 - `images[].url` is a signed link that stops working about an hour after the answer. Show it, do not store it.
@@ -181,6 +190,44 @@ The answer is one of:
 - Riung allows 30 lookups per key per minute. The proxy asks once per user per cache lifetime; if more than 30 different users open your app within one minute, some get 503 and should be treated as "membership unknown" until they retry.
 - `riung.WithMembership` cannot be combined with `riung.PublicRead()`, which has no user.
 
+## Acting as a member
+
+With `riung.WithMemberActions()` the signed-in user can post, reply, react and join without leaving your app. It needs `riung.WithMembership(emailOf)`: every action is done for the email `emailOf` returns.
+
+```go
+handler := riung.NewHandler(client, authorize,
+	riung.WithMembership(emailOf), riung.WithMemberActions())
+```
+
+| Route | JSON body | Answer (status 200) | Riung scope |
+| --- | --- | --- | --- |
+| `POST /posts` | `{"body":"...","request_id":"<uuid, optional>"}` | `{"id":"...","status":"published"}` | `posts:write` |
+| `POST /posts/{postId}/replies` | `{"body":"...","request_id":"<uuid, optional>"}` | `{"id":"...","status":"published"}` | `posts:write` |
+| `PUT /posts/{postId}/reaction` | `{"reacted":true}` | `{"reacted":true,"reaction_count":4}` | `posts:write` |
+| `POST /join` | `{}` | same as `/membership` | `members:join` |
+
+- With the option on, `GET /posts` and `GET /posts/{postId}` carry `reacted` for the signed-in user, and are cached per user.
+- **What a user does here appears in Riung under that person's name.** Riung trusts your server to name the person: return from `emailOf` only the verified email of the user who makes the request, read from your own session. The app cannot name an email; a body that carries one is refused.
+- Riung acts as the active member whose account verified that email, and the rules of the space apply as in the Riung app: who may post, review before publishing (`"status":"pending_review"`: the item is in no list until a manager approves it), content screening.
+- `request_id` makes a retry safe: the same ID never publishes twice.
+- `POST /join` only joins an existing Riung account to a space that is open to join. It never creates an account. `ACCOUNT_NOT_FOUND` tells the person to create one on Riung first, so this route reveals whether the user's own email is on Riung.
+- These routes change data. If your sessions are cookies, protect them against cross-site requests. The proxy only accepts `Content-Type: application/json`, which a plain HTML form cannot send.
+- Riung allows 60 writes per key per minute. Limit each user on your side.
+- Both scopes are granted by Riung per space on request; a key without them answers 502 `UPSTREAM_REJECTED`.
+- A write empties the proxy cache, so the next read shows the change.
+
+Errors of these routes, besides the ones below:
+
+| Status | Code | When |
+| --- | --- | --- |
+| 403 | `NOT_A_MEMBER` | No active member of the space verified the user's email. Offer `POST /join`. |
+| 403 | `FORBIDDEN` | The space does not let this member do it (for example only managers post). |
+| 404 | `ACCOUNT_NOT_FOUND` | `POST /join`: no Riung account verified this email. |
+| 409 | `JOIN_NOT_OPEN` | `POST /join`: the space admits by application or invitation, or is full. |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | The body is not JSON. |
+| 422 | `CONTENT_REJECTED` | The text was refused by content screening. |
+| 422 | `VALIDATION_ERROR` | Empty or too long text, missing `reacted`, an unknown field. |
+
 ## Proxy errors
 
 Every failure has the body `{"error":{"code":"...","message":"..."}}`.
@@ -189,7 +236,7 @@ Every failure has the body `{"error":{"code":"...","message":"..."}}`.
 | --- | --- | --- |
 | 401 | `UNAUTHENTICATED` | Your `authorize` function returned an error. Riung is not called. |
 | 404 | `NOT_FOUND` | Unknown path, an ID that is not a UUID, Riung answered 404, `/members` in public mode, or `/membership` without `riung.WithMembership`. |
-| 405 | `METHOD_NOT_ALLOWED` | Any method but `GET`. |
+| 405 | `METHOD_NOT_ALLOWED` | Any method but `GET`, or a member action without `riung.WithMemberActions()`. |
 | 422 | `VALIDATION_ERROR` | Bad `limit` or `offset`. Riung is not called. |
 | 502 | `UPSTREAM_REJECTED` | Riung answered 401 or 403: the key is wrong, revoked or lacks a scope. A fault of the server configuration; it is logged. |
 | 502 | `UPSTREAM_ERROR` | Any other failure talking to Riung. It is logged. |
