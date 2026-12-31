@@ -1,6 +1,7 @@
 package riung
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"log"
@@ -42,9 +43,24 @@ func WithCacheTTL(ttl time.Duration) HandlerOption {
 	return func(h *handler) { h.ttl = ttl }
 }
 
+// WithMembership serves GET /membership: whether the signed-in user is a
+// member of the space. emailOf must return the email of the user who makes
+// the request, taken from your own session and verified by you, never from
+// anything the app sends: otherwise one user could look up another person.
+// Return an empty email for a user without a verified email (answered as not
+// a member, without asking Riung) and an error for a request without a valid
+// session (answered 401).
+//
+// The API key needs the members:lookup scope. This option cannot be combined
+// with PublicRead, which has no user.
+func WithMembership(emailOf func(*http.Request) (string, error)) HandlerOption {
+	return func(h *handler) { h.emailOf = emailOf }
+}
+
 type handler struct {
 	client    *Client
 	authorize func(*http.Request) error
+	emailOf   func(*http.Request) (string, error)
 	public    bool
 	ttl       time.Duration
 
@@ -81,6 +97,8 @@ func NewHandler(client *Client, authorize func(*http.Request) error, options ...
 		panic("riung: NewHandler needs an authorize function; pass riung.PublicRead() to serve without a user check")
 	case authorize != nil && h.public:
 		panic("riung: pass either an authorize function or riung.PublicRead(), not both")
+	case h.emailOf != nil && h.public:
+		panic("riung: WithMembership needs a signed-in user and cannot be combined with riung.PublicRead()")
 	}
 	return h
 }
@@ -107,6 +125,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a fixed route, a UUID, and a validated limit and offset.
 	path := r.URL.Path
 	switch {
+	case path == "/membership" && h.emailOf != nil:
+		h.serveMembership(w, r)
 	case path == "/space":
 		h.serve(w, r, path, nil)
 	case path == "/members" && !h.public, path == "/events", path == "/announcements":
@@ -157,13 +177,46 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, path string, pag
 		query = page.query()
 	}
 
+	h.respond(w, key, path, func() (json.RawMessage, error) {
+		return h.client.get(r.Context(), path, query)
+	})
+}
+
+const notMember = `{"member":false,"membership":null}`
+
+// serveMembership answers for the email the partner's own session gives,
+// never for one named by the app. The email is sent to Riung in a request
+// body and is kept out of URLs, log lines and cache keys.
+func (h *handler) serveMembership(w http.ResponseWriter, r *http.Request) {
+	email, err := h.emailOf(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "sign in to continue")
+		return
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		w.Write([]byte(notMember))
+		return
+	}
+	// ponytail: one upstream lookup per user per TTL, and Riung allows 30 a
+	// minute; share the cache across instances or raise the TTL if more than
+	// that many distinct users open the app in a minute.
+	sum := sha256.Sum256([]byte(email))
+	h.respond(w, "/membership#"+string(sum[:]), "/membership", func() (json.RawMessage, error) {
+		return h.client.lookupMember(r.Context(), email)
+	})
+}
+
+// respond serves key from the cache, or from fetch, and maps a failure to the
+// proxy errors. logPath names the route in log lines.
+func (h *handler) respond(w http.ResponseWriter, key, logPath string, fetch func() (json.RawMessage, error)) {
 	cached, found := h.cached(key)
 	if found && time.Since(cached.at) < h.ttl {
 		w.Write(cached.body)
 		return
 	}
 
-	body, err := h.client.get(r.Context(), path, query)
+	body, err := fetch()
 	if err == nil {
 		h.store(key, body)
 		w.Write(body)
@@ -188,10 +241,10 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, path string, pag
 		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "try again later")
 	case errors.Is(err, ErrUnauthenticated), errors.Is(err, ErrInsufficientScope):
 		// A server configuration fault: the key is wrong, revoked or lacks a scope.
-		log.Printf("riung: the API key was rejected on %s: check RIUNG_API_KEY and its scopes: %v", path, err)
+		log.Printf("riung: the API key was rejected on %s: check RIUNG_API_KEY and its scopes: %v", logPath, err)
 		writeError(w, http.StatusBadGateway, "UPSTREAM_REJECTED", "the server could not read from Riung")
 	default:
-		log.Printf("riung: request for %s failed: %v", path, err)
+		log.Printf("riung: request for %s failed: %v", logPath, err)
 		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "the server could not read from Riung")
 	}
 }

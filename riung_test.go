@@ -488,3 +488,135 @@ func TestHandlerOnlyGET(t *testing.T) {
 		t.Errorf("Riung saw %d requests", len(fake.seen()))
 	}
 }
+
+// --- member lookup ---
+
+const (
+	memberAnswer    = `{"member":true,"membership":` + memberJSON + `}`
+	notMemberAnswer = `{"member":false,"membership":null}`
+)
+
+// lookupFake answers a lookup by the email in the request body and records
+// each body it receives.
+func lookupFake(bodies *[]string, mu *sync.Mutex) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		*bodies = append(*bodies, string(raw))
+		mu.Unlock()
+		if strings.Contains(string(raw), "raka@example.com") {
+			success(memberAnswer)(w, r)
+			return
+		}
+		success(notMemberAnswer)(w, r)
+	}
+}
+
+func TestLookupMember(t *testing.T) {
+	var bodies []string
+	var mu sync.Mutex
+	fake, client := newFake(t, lookupFake(&bodies, &mu))
+
+	found, err := client.LookupMember(context.Background(), "raka@example.com")
+	if err != nil || !found.IsMember || found.Member == nil || found.Member.Name != "Raka" {
+		t.Fatalf("member: %+v, %v", found, err)
+	}
+	missing, err := client.LookupMember(context.Background(), "nobody@example.com")
+	if err != nil || missing.IsMember || missing.Member != nil {
+		t.Fatalf("not a member: %+v, %v", missing, err)
+	}
+
+	request := fake.seen()[0]
+	if request.Method != http.MethodPost || request.URL.String() != "/open/v1/members/lookup" {
+		t.Errorf("request = %s %s", request.Method, request.URL)
+	}
+	if request.Header.Get("Content-Type") != "application/json" || request.Header.Get("Authorization") != "Bearer "+testKey {
+		t.Errorf("headers = %v", request.Header)
+	}
+	if bodies[0] != `{"email":"raka@example.com"}` {
+		t.Errorf("body = %s", bodies[0])
+	}
+
+	fake.setRespond(failure(403, "INSUFFICIENT_SCOPE", "missing scope"))
+	if _, err := client.LookupMember(context.Background(), "raka@example.com"); !errors.Is(err, ErrInsufficientScope) {
+		t.Errorf("without the scope: err = %v", err)
+	}
+}
+
+func TestHandlerMembership(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+
+	var bodies []string
+	var mu sync.Mutex
+	fake, client := newFake(t, lookupFake(&bodies, &mu))
+
+	// The email comes from the partner's session (here a header the test sets
+	// to stand for it), never from what the app asks for.
+	emailOf := func(r *http.Request) (string, error) {
+		switch r.Header.Get("X-Test-Session") {
+		case "raka":
+			return " Raka@Example.com ", nil
+		case "guest":
+			return "guest@example.com", nil
+		case "no-email":
+			return "", nil
+		}
+		return "", errors.New("no session")
+	}
+	h := NewHandler(client, allow, WithMembership(emailOf))
+
+	member := call(h, "GET", "/membership?email=victim@example.com", "X-Test-Session", "raka")
+	if member.Code != 200 || member.Body.String() != memberAnswer {
+		t.Fatalf("member: %d %s", member.Code, member.Body)
+	}
+	if got := member.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q", got)
+	}
+	if guest := call(h, "GET", "/membership", "X-Test-Session", "guest"); guest.Body.String() != notMemberAnswer {
+		t.Errorf("guest: %s", guest.Body)
+	}
+	// Each user is asked once, then served from the cache; no user gets the
+	// answer of another.
+	call(h, "GET", "/membership", "X-Test-Session", "raka")
+	if again := call(h, "GET", "/membership", "X-Test-Session", "guest"); again.Body.String() != notMemberAnswer {
+		t.Errorf("guest got another user's answer: %s", again.Body)
+	}
+	if len(bodies) != 2 || bodies[0] != `{"email":"raka@example.com"}` || bodies[1] != `{"email":"guest@example.com"}` {
+		t.Fatalf("upstream bodies = %q", bodies)
+	}
+	for _, request := range fake.seen() {
+		if strings.Contains(request.URL.String(), "@") || strings.Contains(request.URL.String(), "victim") {
+			t.Errorf("email in upstream URL: %s", request.URL)
+		}
+	}
+
+	// No verified email: not a member, without asking Riung. No session: 401.
+	if none := call(h, "GET", "/membership", "X-Test-Session", "no-email"); none.Code != 200 || none.Body.String() != notMemberAnswer {
+		t.Errorf("no email: %d %s", none.Code, none.Body)
+	}
+	wantError(t, call(h, "GET", "/membership"), 401, "UNAUTHENTICATED")
+	if len(bodies) != 2 {
+		t.Errorf("Riung was asked %d times, want 2", len(bodies))
+	}
+
+	// A key without the scope is a server fault; the email stays out of logs.
+	fake.setRespond(failure(403, "INSUFFICIENT_SCOPE", "missing scope"))
+	uncached := NewHandler(client, allow, WithMembership(emailOf), WithCacheTTL(0))
+	wantError(t, call(uncached, "GET", "/membership", "X-Test-Session", "raka"), 502, "UPSTREAM_REJECTED")
+	if logged.Len() == 0 || strings.Contains(strings.ToLower(logged.String()), "raka@example.com") || strings.Contains(logged.String(), "riung_live_") {
+		t.Errorf("log = %q", logged.String())
+	}
+}
+
+func TestHandlerMembershipIsOptIn(t *testing.T) {
+	fake, client := newFake(t, success(memberAnswer))
+	wantError(t, call(NewHandler(client, allow), "GET", "/membership"), 404, "NOT_FOUND")
+	if len(fake.seen()) != 0 {
+		t.Errorf("Riung saw %d requests", len(fake.seen()))
+	}
+	mustPanic(t, "WithMembership with PublicRead", func() {
+		NewHandler(client, nil, PublicRead(), WithMembership(func(*http.Request) (string, error) { return "", nil }))
+	})
+}

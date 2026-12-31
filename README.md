@@ -88,6 +88,7 @@ events, err := client.Events(ctx, riung.PageParams{})
 event, err := client.Event(ctx, eventID)
 announcements, err := client.Announcements(ctx, riung.PageParams{})
 announcement, err := client.Announcement(ctx, announcementID)
+membership, err := client.LookupMember(ctx, "person@example.com") // scope members:lookup
 ```
 
 Lists return `riung.Page[T]` with `Items`, `Total`, `Limit` and `Offset`. A zero `Limit` means the API default (20); the maximum is 100.
@@ -126,11 +127,45 @@ Paths are relative to where the handler is mounted. Every route is `GET`.
 | `/events/{eventId}` | one event | `events:read` |
 | `/announcements?limit=&offset=` | page of announcements | `announcements:read` |
 | `/announcements/{announcementId}` | one announcement | `announcements:read` |
+| `/membership` | whether the signed-in user is a member | `members:lookup` |
 
 - The body is the Riung `results` value itself, without the envelope. Field names are those of the Riung Open API (`snake_case`).
 - A page is `{"items":[...],"total":41,"limit":20,"offset":0}`.
 - `limit` is 1 to 100 (default 20), `offset` is 0 to 100000 (default 0). They are checked before Riung is called.
 - IDs are UUIDs. Anything else is answered 404 without a call to Riung.
+
+## Membership of the signed-in user
+
+`GET /membership` tells your app whether the person using it is a member of the space, so it can show a "join on Riung" screen to everyone else. It is off until you pass `riung.WithMembership`:
+
+```go
+handler := riung.NewHandler(client, authorize, riung.WithMembership(emailOf))
+
+// emailOf returns the VERIFIED email of the user who makes the request, read
+// from your own session. Never read it from the query, the body or a header
+// the app controls.
+func emailOf(r *http.Request) (string, error) {
+	user, ok := sessionUser(r) // your own session lookup
+	if !ok {
+		return "", errors.New("no session") // answered 401
+	}
+	return user.VerifiedEmail, nil // "" when unverified: answered as not a member
+}
+```
+
+The answer is one of:
+
+```json
+{"member": true, "membership": {"id": "...", "name": "...", "roles": ["..."], "joined_at": "..."}}
+{"member": false, "membership": null}
+```
+
+- The API key needs the `members:lookup` scope. Riung grants it per space; ask for it in your access request. Without it the route answers 502 `UPSTREAM_REJECTED`.
+- "Not a member" is the same answer for a person without a Riung account, a person who has not joined the space, and an email the person has not verified on Riung.
+- The route takes no parameter. The app cannot name an email, so one user cannot look up another person.
+- The email goes to Riung in a request body. It is never written to a URL or a log line.
+- Riung allows 30 lookups per key per minute. The proxy asks once per user per cache lifetime; if more than 30 different users open your app within one minute, some get 503 and should be treated as "membership unknown" until they retry.
+- `riung.WithMembership` cannot be combined with `riung.PublicRead()`, which has no user.
 
 ## Proxy errors
 
@@ -139,7 +174,7 @@ Every failure has the body `{"error":{"code":"...","message":"..."}}`.
 | Status | Code | When |
 | --- | --- | --- |
 | 401 | `UNAUTHENTICATED` | Your `authorize` function returned an error. Riung is not called. |
-| 404 | `NOT_FOUND` | Unknown path, an ID that is not a UUID, Riung answered 404, or `/members` in public mode. |
+| 404 | `NOT_FOUND` | Unknown path, an ID that is not a UUID, Riung answered 404, `/members` in public mode, or `/membership` without `riung.WithMembership`. |
 | 405 | `METHOD_NOT_ALLOWED` | Any method but `GET`. |
 | 422 | `VALIDATION_ERROR` | Bad `limit` or `offset`. Riung is not called. |
 | 502 | `UPSTREAM_REJECTED` | Riung answered 401 or 403: the key is wrong, revoked or lacks a scope. A fault of the server configuration; it is logged. |

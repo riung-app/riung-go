@@ -6,6 +6,7 @@
 package riung
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -200,6 +201,34 @@ func (c *Client) Announcement(ctx context.Context, id string) (Announcement, err
 	return decode[Announcement](c.getByID(ctx, "/announcements/", id))
 }
 
+// Membership answers whether an email belongs to an active member of the
+// space. Member is nil when it does not.
+type Membership struct {
+	IsMember bool    `json:"member"`
+	Member   *Member `json:"membership"`
+}
+
+// LookupMember asks whether email belongs to an active member of the space.
+// Scope: members:lookup, which Riung grants per space on request.
+//
+// Pass only the email of the person signed in to your own app, and only an
+// email you have verified. "Not a member" is the same answer whether or not
+// the email has a Riung account. Riung allows 30 lookups per key per minute,
+// so cache the answer. The email travels in the request body, never in a URL.
+func (c *Client) LookupMember(ctx context.Context, email string) (Membership, error) {
+	return decode[Membership](c.lookupMember(ctx, email))
+}
+
+func (c *Client) lookupMember(ctx context.Context, email string) (json.RawMessage, error) {
+	body, err := json.Marshal(struct {
+		Email string `json:"email"`
+	}{email})
+	if err != nil {
+		return nil, fmt.Errorf("riung: %w", err)
+	}
+	return c.do(ctx, http.MethodPost, "/members/lookup", nil, body)
+}
+
 // RateLimit is the quota state of the key, as of the last answer.
 type RateLimit struct {
 	Limit     int           // requests allowed per minute
@@ -265,20 +294,32 @@ func isUUID(id string) bool {
 	return true
 }
 
-// get performs one GET under /open/v1 and returns the `results` value of the
-// envelope. Every request is built from scratch: only the key, in the
-// Authorization header, and the given query leave this process.
 func (c *Client) get(ctx context.Context, path string, query url.Values) (json.RawMessage, error) {
+	return c.do(ctx, http.MethodGet, path, query, nil)
+}
+
+// do performs one request under /open/v1 and returns the `results` value of
+// the envelope. Every request is built from scratch: only the key, in the
+// Authorization header, the given query and the given JSON body leave this
+// process.
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte) (json.RawMessage, error) {
 	target := c.baseURL + "/open/v1" + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	var payload io.Reader
+	if body != nil {
+		payload = bytes.NewReader(body)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, target, payload)
 	if err != nil {
 		return nil, fmt.Errorf("riung: %w", err)
 	}
 	request.Header.Set("Authorization", "Bearer "+c.key)
 	request.Header.Set("Accept", "application/json")
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
 
 	response, err := c.http.Do(request)
 	if err != nil {
@@ -287,7 +328,7 @@ func (c *Client) get(ctx context.Context, path string, query url.Values) (json.R
 	defer response.Body.Close()
 	c.recordRate(response.Header)
 
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
+	answer, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
 	if err != nil {
 		return nil, fmt.Errorf("riung: read answer: %w", err)
 	}
@@ -300,7 +341,7 @@ func (c *Client) get(ctx context.Context, path string, query url.Values) (json.R
 			} `json:"error"`
 		} `json:"meta"`
 	}
-	decodeErr := json.Unmarshal(body, &envelope)
+	decodeErr := json.Unmarshal(answer, &envelope)
 
 	if response.StatusCode != http.StatusOK {
 		// The body of a failure may not be an envelope (a gateway page, for example).
